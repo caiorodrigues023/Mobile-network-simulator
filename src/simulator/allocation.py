@@ -5,8 +5,6 @@
 
 from __future__ import annotations
 
-from collections import deque
-
 from typing import Any, Callable, Optional
 
 import numpy as np
@@ -227,9 +225,7 @@ def optimal_sinr_power_control(
     if K == 0:
         return np.zeros(0, dtype=float), True
 
-    p_cipc = channel_inversion_power_control(
-        G_eff, P_n, gamma_tar_db=gamma_tar_db, p_max_w=p_max_w
-    )
+    p_cipc = channel_inversion_power_control(G_eff, P_n, gamma_tar_db=gamma_tar_db, p_max_w=p_max_w)
     if K == 1:
         return p_cipc, True
 
@@ -410,60 +406,11 @@ def DPC_Dual_Loop_Vectorized(
             "active": [active.copy()],
         }
 
-    W_JANELA = 5        # nº de iterações externas consecutivas na janela (X)
-    TOL_JANELA = 1.0    # amplitude máxima (max - min) de gamma_tar por UE, em dB
-
-    # =====================================================================
-    # LOOP INTERNO (UD-DPC) - PARADA BASEADA NO SINR TARGET
-    # =====================================================================
-    # Entradas:
-    #   P_dbm     : potências atuais (dBm)
-    #   active    : máscara dos UEs ativos
-    #   gamma_tar : metas de SINR em dB
-    #   limit     : máximo de passos (trava de segurança)
-    # Retorna: potências (dBm) ao final do ajuste.
-    def _ud_dpc(P_dbm, active, gamma_tar, limit):
-        gamma_tar_lin = np.exp(gamma_tar * _LN10_DIV10)
-
-        for _ in range(limit):
-            # --- SINR com as potências atuais ---
-            p_watts = np.where(active, _dbm_to_w(P_dbm), 0.0)
-            rx_tot = G_eff @ p_watts
-            rx_util = diag_G * p_watts
-            interf = np.maximum(rx_tot - rx_util, 0.0)
-            sinr_lin = np.where(active & (p_watts > 0.0), rx_util / (interf + P_n), 0.0)
-            sinr_db = 10.0 * np.log10(np.maximum(sinr_lin, 1e-30))
-
-            if hist is not None:
-                hist["power_w"].append(p_watts.copy())
-                hist["sinr_lin"].append(sinr_lin.copy())
-
-            # --- CRITÉRIO DE PARADA: todos os UEs ativos "resolvidos" ---
-            # (a) SINR dentro da tolerância do target
-            no_alvo = np.abs(sinr_db - gamma_tar) <= tol_f
-            # (b) saturado em P_max com SINR abaixo do target (não há como subir)
-            sat_max = (P_dbm >= p_max_f - 1e-9) & (sinr_db < gamma_tar - tol_f)
-            # (c) saturado em P_min com SINR acima do target (não há como descer)
-            sat_min = (P_dbm <= p_min_f + 1e-9) & (sinr_db > gamma_tar + tol_f)
-            resolvido = no_alvo | sat_max | sat_min
-
-            if np.all(resolvido[active]):
-                break
-
-            # --- ATUALIZAÇÃO DE POTÊNCIA (passo mu_f na direção do target) ---
-            direcao = np.sign(gamma_tar_lin - sinr_lin)
-            P_dbm = np.where(
-                active,
-                np.clip(P_dbm + mu_f * direcao, p_min_f, p_max_f),
-                P_dbm,
-            )
-        return P_dbm
-
     # =====================================================================
     # PARÂMETROS DO CRITÉRIO DE CONVERGÊNCIA (LOOP EXTERNO)
     # =====================================================================
-    X_ESTAVEL = 5       # repetições consecutivas do mesmo padrão exigidas (X)
-    BONUS_BLOCK = 3     # repetições extras exigidas após um UE ser desligado
+    X_ESTAVEL = 5  # repetições consecutivas do mesmo padrão exigidas (X)
+    BONUS_BLOCK = 3  # repetições extras exigidas após um UE ser desligado
 
     # =====================================================================
     # LOOP INTERNO (UD-DPC) - PARADA BASEADA NO SINR TARGET
@@ -501,12 +448,12 @@ def DPC_Dual_Loop_Vectorized(
     # =====================================================================
     # ESTADO DA DETECÇÃO DE CICLO
     # =====================================================================
-    lista_tar = []        # gamma_tar de cada iteração externa (desde o último bloqueio)
-    vistos = {}           # chave do estado -> posição em lista_tar da última ocorrência
-    confirmacoes = 0      # nº de iterações seguidas em que o estado repetiu com o MESMO período
-    periodo_ant = None    # período da repetição anterior
-    bonus = 0             # repetições extras exigidas após bloqueio de UE
-    periodo = None        # período do ciclo detectado (1 = ponto fixo)
+    lista_tar = []  # gamma_tar de cada iteração externa (desde o último bloqueio)
+    vistos = {}  # chave do estado -> posição em lista_tar da última ocorrência
+    confirmacoes = 0  # nº de iterações seguidas em que o estado repetiu com o MESMO período
+    periodo_ant = None  # período da repetição anterior
+    bonus = 0  # repetições extras exigidas após bloqueio de UE
+    periodo = None  # período do ciclo detectado (1 = ponto fixo)
     convergiu = False
     outer_idx = 0
 
@@ -534,12 +481,7 @@ def DPC_Dual_Loop_Vectorized(
         # Regra 1: Target Increase
         can_up = active & (sinr_db >= gamma_tar - tol_f) & (P_dbm < p_max_f - 1e-9)
         # Regra 2: Target Decrease
-        need_down = (
-            active
-            & (~can_up)
-            & (P_dbm >= p_max_f - 1e-9)
-            & (sinr_db < gamma_tar - tol_f)
-        )
+        need_down = active & (~can_up) & (P_dbm >= p_max_f - 1e-9) & (sinr_db < gamma_tar - tol_f)
 
         gamma_tar = np.where(can_up, np.minimum(gmax_f, gamma_tar + 1.0), gamma_tar)
         gamma_tar = np.where(need_down, gamma_tar - 1.0, gamma_tar)

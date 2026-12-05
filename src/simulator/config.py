@@ -22,8 +22,8 @@ GAMMA_TAR_INIT: float = 10.0  # Meta inicial de SINR = 10 dB
 GAMMA_MAX_DB: float = 20.0  # Teto físico de SINR (saturação QAM) = 20 dB
 GAMMA_MIN_DB: float = -10.0  # Limiar de Outage / Bloqueio = -10 dB
 TOL_DB: float = 0.5  # Margem de tolerância do loop externo (dB)
-T_OUTER_DEFAULT: int = 35  # Iterações do loop externo (SciChal4A)
-T_INNER_DEFAULT: int = 25  # Iterações do loop interno por rodada externa
+T_OUTER_DEFAULT: int = 150  # Iterações do loop externo (SciChal4A)
+T_INNER_DEFAULT: int = 50  # Iterações do loop interno por rodada externa
 
 # Antenas (comprimento de onda normalizado: R ∝ λ ⇒ ganho adimensional)
 _LAMBDA: float = 1.0
