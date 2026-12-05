@@ -724,13 +724,14 @@ def build_cdfs_figure(
         lbl = MODEL_LABELS.get(key, key)
         col = PLOTLY_COLORS.get(key, "#38bdf8")
 
-        # 1. Potência
-        raw_p = sm.tx_power_w if power_metric == "tx_dbm" else sm.rx_power_w
-        if power_metric == "tx_dbm":
-            p_dbm = np.where(raw_p > 0.0, 10.0 * np.log10(np.maximum(raw_p, 1e-12) * 1000.0), -5.0)
-        else:
-            pos_p = raw_p[raw_p > 0.0]
-            p_dbm = 10.0 * np.log10(np.maximum(pos_p, 1e-18) * 1000.0) if pos_p.size else np.array([-150.0])
+        active_mask = sm.tx_power_w > 0.0
+        if not np.any(active_mask):
+            continue
+
+        # 1. Potência (exclui UEs desligados / em outage)
+        raw_p = (sm.tx_power_w if power_metric == "tx_dbm" else sm.rx_power_w)[active_mask]
+        pos_p = raw_p[raw_p > 0.0]
+        p_dbm = 10.0 * np.log10(np.maximum(pos_p, 1e-18) * 1000.0) if pos_p.size else np.array([-150.0])
 
         fig.add_trace(
             go.Scatter(
@@ -746,9 +747,10 @@ def build_cdfs_figure(
         )
 
         # 2. SINR (dB)
+        sinr_active = sm.sinr_db[active_mask]
         fig.add_trace(
             go.Scatter(
-                x=np.percentile(sm.sinr_db, pct_grid),
+                x=np.percentile(sinr_active, pct_grid),
                 y=y_prob,
                 mode="lines",
                 name=lbl,
@@ -761,7 +763,7 @@ def build_cdfs_figure(
         )
 
         # 3. Capacidade / SE
-        c_arr = sm.se_bps_hz if cap_metric == "se" else sm.capacity_mbps
+        c_arr = (sm.se_bps_hz if cap_metric == "se" else sm.capacity_mbps)[active_mask]
         fig.add_trace(
             go.Scatter(
                 x=np.percentile(c_arr, pct_grid),

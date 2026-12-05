@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+
 from typing import Any, Callable, Optional
 
 import numpy as np
@@ -408,49 +410,118 @@ def DPC_Dual_Loop_Vectorized(
             "active": [active.copy()],
         }
 
-    for outer_idx in range(t_outer):
-        if not np.any(active):
-            break
+    W_JANELA = 5        # nº de iterações externas consecutivas na janela (X)
+    TOL_JANELA = 1.0    # amplitude máxima (max - min) de gamma_tar por UE, em dB
 
+    # =====================================================================
+    # LOOP INTERNO (UD-DPC) - PARADA BASEADA NO SINR TARGET
+    # =====================================================================
+    # Entradas:
+    #   P_dbm     : potências atuais (dBm)
+    #   active    : máscara dos UEs ativos
+    #   gamma_tar : metas de SINR em dB
+    #   limit     : máximo de passos (trava de segurança)
+    # Retorna: potências (dBm) ao final do ajuste.
+    def _ud_dpc(P_dbm, active, gamma_tar, limit):
         gamma_tar_lin = np.exp(gamma_tar * _LN10_DIV10)
-        inner_limit = max(t_inner, min_full_sweep) if outer_idx == 0 else t_inner
 
-        P_prev1: Optional[np.ndarray] = None
-        P_prev2: Optional[np.ndarray] = None
-        n_ciclo = 0
-
-        # ---------------- LOOP INTERNO (UD-DPC) ----------------
-        for _ in range(inner_limit):
+        for _ in range(limit):
+            # --- SINR com as potências atuais ---
             p_watts = np.where(active, _dbm_to_w(P_dbm), 0.0)
             rx_tot = G_eff @ p_watts
             rx_util = diag_G * p_watts
             interf = np.maximum(rx_tot - rx_util, 0.0)
             sinr_lin = np.where(active & (p_watts > 0.0), rx_util / (interf + P_n), 0.0)
+            sinr_db = 10.0 * np.log10(np.maximum(sinr_lin, 1e-30))
 
             if hist is not None:
                 hist["power_w"].append(p_watts.copy())
                 hist["sinr_lin"].append(sinr_lin.copy())
 
-            if P_prev2 is not None and np.array_equal(P_dbm, P_prev2):
-                n_ciclo += 1
-                if n_ciclo >= 2:
-                    break
-            else:
-                n_ciclo = 0
+            # --- CRITÉRIO DE PARADA: todos os UEs ativos "resolvidos" ---
+            # (a) SINR dentro da tolerância do target
+            no_alvo = np.abs(sinr_db - gamma_tar) <= tol_f
+            # (b) saturado em P_max com SINR abaixo do target (não há como subir)
+            sat_max = (P_dbm >= p_max_f - 1e-9) & (sinr_db < gamma_tar - tol_f)
+            # (c) saturado em P_min com SINR acima do target (não há como descer)
+            sat_min = (P_dbm <= p_min_f + 1e-9) & (sinr_db > gamma_tar + tol_f)
+            resolvido = no_alvo | sat_max | sat_min
 
+            if np.all(resolvido[active]):
+                break
+
+            # --- ATUALIZAÇÃO DE POTÊNCIA (passo mu_f na direção do target) ---
             direcao = np.sign(gamma_tar_lin - sinr_lin)
-            P_next = np.where(
+            P_dbm = np.where(
                 active,
                 np.clip(P_dbm + mu_f * direcao, p_min_f, p_max_f),
                 P_dbm,
             )
-            if np.array_equal(P_next, P_dbm):
-                break
-            P_prev2 = P_prev1
-            P_prev1 = P_dbm
-            P_dbm = P_next
+        return P_dbm
 
-        # ---------------- LOOP EXTERNO (NEGOCIAÇÃO DE ALVO) ----------------
+    # =====================================================================
+    # PARÂMETROS DO CRITÉRIO DE CONVERGÊNCIA (LOOP EXTERNO)
+    # =====================================================================
+    X_ESTAVEL = 5       # repetições consecutivas do mesmo padrão exigidas (X)
+    BONUS_BLOCK = 3     # repetições extras exigidas após um UE ser desligado
+
+    # =====================================================================
+    # LOOP INTERNO (UD-DPC) - PARADA BASEADA NO SINR TARGET
+    # =====================================================================
+    def _ud_dpc(P_dbm, active, gamma_tar, limit):
+        gamma_tar_lin = np.exp(gamma_tar * _LN10_DIV10)
+
+        for _ in range(limit):
+            p_watts = np.where(active, _dbm_to_w(P_dbm), 0.0)
+            rx_tot = G_eff @ p_watts
+            rx_util = diag_G * p_watts
+            interf = np.maximum(rx_tot - rx_util, 0.0)
+            sinr_lin = np.where(active & (p_watts > 0.0), rx_util / (interf + P_n), 0.0)
+            sinr_db = 10.0 * np.log10(np.maximum(sinr_lin, 1e-30))
+
+            if hist is not None:
+                hist["power_w"].append(p_watts.copy())
+                hist["sinr_lin"].append(sinr_lin.copy())
+
+            # UE "resolvido": no alvo, ou saturado sem poder corrigir
+            no_alvo = np.abs(sinr_db - gamma_tar) <= tol_f
+            sat_max = (P_dbm >= p_max_f - 1e-9) & (sinr_db < gamma_tar - tol_f)
+            sat_min = (P_dbm <= p_min_f + 1e-9) & (sinr_db > gamma_tar + tol_f)
+            if np.all((no_alvo | sat_max | sat_min)[active]):
+                break
+
+            direcao = np.sign(gamma_tar_lin - sinr_lin)
+            P_dbm = np.where(
+                active,
+                np.clip(P_dbm + mu_f * direcao, p_min_f, p_max_f),
+                P_dbm,
+            )
+        return P_dbm
+
+    # =====================================================================
+    # ESTADO DA DETECÇÃO DE CICLO
+    # =====================================================================
+    lista_tar = []        # gamma_tar de cada iteração externa (desde o último bloqueio)
+    vistos = {}           # chave do estado -> posição em lista_tar da última ocorrência
+    confirmacoes = 0      # nº de iterações seguidas em que o estado repetiu com o MESMO período
+    periodo_ant = None    # período da repetição anterior
+    bonus = 0             # repetições extras exigidas após bloqueio de UE
+    periodo = None        # período do ciclo detectado (1 = ponto fixo)
+    convergiu = False
+    outer_idx = 0
+
+    # =====================================================================
+    # LOOP EXTERNO (NEGOCIAÇÃO DE META)
+    # =====================================================================
+    # t_outer é trava de segurança
+    while outer_idx < t_outer:
+        if not np.any(active):
+            break
+
+        inner_limit = max(t_inner, min_full_sweep) if outer_idx == 0 else t_inner
+        P_dbm = _ud_dpc(P_dbm, active, gamma_tar, inner_limit)
+
+        # ---------- NEGOCIAÇÃO DE ALVO ----------
         p_watts = np.where(active, _dbm_to_w(P_dbm), 0.0)
         rx_tot = G_eff @ p_watts
         rx_util = diag_G * p_watts
@@ -458,12 +529,11 @@ def DPC_Dual_Loop_Vectorized(
         sinr_lin = np.where(active & (p_watts > 0.0), rx_util / (interf + P_n), 0.0)
         sinr_db = 10.0 * np.log10(np.maximum(sinr_lin, 1e-30))
 
-        old_tar = gamma_tar.copy()
         old_active = active.copy()
 
-        # Regra 1: Target Increase (atingiu meta com folga P < P_max)
+        # Regra 1: Target Increase
         can_up = active & (sinr_db >= gamma_tar - tol_f) & (P_dbm < p_max_f - 1e-9)
-        # Regra 2: Target Decrease (saturado em P_max sem atingir a meta)
+        # Regra 2: Target Decrease
         need_down = (
             active
             & (~can_up)
@@ -474,7 +544,7 @@ def DPC_Dual_Loop_Vectorized(
         gamma_tar = np.where(can_up, np.minimum(gmax_f, gamma_tar + 1.0), gamma_tar)
         gamma_tar = np.where(need_down, gamma_tar - 1.0, gamma_tar)
 
-        # Regra 3: UE Blocking (meta negociada caiu abaixo de gamma_min_db)
+        # Regra 3: UE Blocking
         blocked_now = active & (gamma_tar < gmin_f)
         if np.any(blocked_now):
             active = active & (~blocked_now)
@@ -484,10 +554,68 @@ def DPC_Dual_Loop_Vectorized(
             hist["target_db"].append(gamma_tar.copy())
             hist["active"].append(active.copy())
 
-        if np.array_equal(gamma_tar, old_tar) and np.array_equal(active, old_active):
-            break
+        outer_idx += 1
 
-    # Avaliação final rigorosamente consistente com `active` (UEs bloqueados em 0 W)
+        # ---------- CRITÉRIO DE PARADA: ciclo de estado ----------
+        if not np.array_equal(active, old_active):
+            # UE desligado: o sistema mudou. Descarta o histórico e exige
+            # repetições extras (margem para achar outro ponto ótimo).
+            lista_tar.clear()
+            vistos.clear()
+            confirmacoes = 0
+            periodo_ant = None
+            bonus = BONUS_BLOCK
+
+        # chave do estado = metas de todos os UEs + conjunto ativo
+        chave = (gamma_tar.tobytes(), active.tobytes())
+        pos = len(lista_tar)
+
+        if chave in vistos:
+            periodo = pos - vistos[chave]
+            # só conta se o período for o mesmo da repetição anterior
+            confirmacoes = confirmacoes + 1 if periodo == periodo_ant else 1
+            periodo_ant = periodo
+        else:
+            confirmacoes = 0
+            periodo_ant = None
+
+        vistos[chave] = pos
+        lista_tar.append(gamma_tar.copy())
+
+        # Exige pelo menos X (+bonus) iterações confirmadas e, no mínimo,
+        # um ciclo completo (confirmacoes >= periodo).
+        if periodo_ant is not None:
+            exigido = max(X_ESTAVEL + bonus, periodo_ant)
+            if confirmacoes >= exigido:
+                periodo = periodo_ant
+                convergiu = True
+                break
+
+    # =====================================================================
+    # PASSADA FINAL COM META MÍNIMA DO CICLO
+    # =====================================================================
+    # Ponto fixo (periodo = 1): meta_min é a própria meta, nada muda.
+    # Ciclo (ex.: 5,5,6 ou 5,5,5,6,6): usa o piso do ciclo, que é sustentável.
+    if convergiu and np.any(active):
+        meta_min = np.stack(lista_tar[-periodo:]).min(axis=0)
+        novo_tar = np.where(active, meta_min, gamma_tar)
+
+        if not np.array_equal(novo_tar, gamma_tar):
+            gamma_tar = novo_tar
+            P_dbm = _ud_dpc(P_dbm, active, gamma_tar, t_inner)
+
+            if hist is not None:
+                hist["outer_marks"].append(len(hist["power_w"]))
+                hist["target_db"].append(gamma_tar.copy())
+                hist["active"].append(active.copy())
+
+    if hist is not None:
+        hist["convergiu"] = convergiu
+        hist["periodo_ciclo"] = periodo if convergiu else None
+
+    # =====================================================================
+    # AVALIAÇÃO FINAL (UEs bloqueados em 0 W)
+    # =====================================================================
     p_final = np.where(active, _dbm_to_w(P_dbm), 0.0)
     sinr_final = calculate_sinr_vector(G_eff, p_final, P_n)
 

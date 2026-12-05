@@ -14,3 +14,21 @@ __pycache__/
 
 # Streamlit local secrets
 .streamlit/secrets.toml
+.vscode/settings.json
+src/mobile_network_simulator.egg-info/dependency_links.txt
+src/mobile_network_simulator.egg-info/PKG-INFO
+src/mobile_network_simulator.egg-info/requires.txt
+src/mobile_network_simulator.egg-info/SOURCES.txt
+src/mobile_network_simulator.egg-info/top_level.txt
+src/mobile_network_simulator.egg-info/dependency_links.txt
+src/mobile_network_simulator.egg-info/PKG-INFO
+src/mobile_network_simulator.egg-info/requires.txt
+src/mobile_network_simulator.egg-info/SOURCES.txt
+src/mobile_network_simulator.egg-info/top_level.txt
+src/mobile_network_simulator.egg-info/dependency_links.txt
+src/mobile_network_simulator.egg-info/dependency_links.txt
+src/mobile_network_simulator.egg-info/PKG-INFO
+src/mobile_network_simulator.egg-info/requires.txt
+src/mobile_network_simulator.egg-info/SOURCES.txt
+src/mobile_network_simulator.egg-info/top_level.txt
+src/mobile_network_simulator.egg-info/dependency_links.txt
