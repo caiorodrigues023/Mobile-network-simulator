@@ -715,6 +715,30 @@ def plotar_convergencia_dual_loop(
     for m in hist["outer_marks"]:
         ax_p.axvline(m - 0.5, color="gray", ls=":", lw=0.6, alpha=0.7)
 
+    pat_in = hist.get("pattern_inner_idx")
+    pat_out = hist.get("pattern_outer_idx")
+    conv_in = hist.get("converged_inner_idx")
+    conv_out = hist.get("converged_outer_idx")
+    per_ciclo = hist.get("periodo_ciclo")
+    per_tag = f", p={per_ciclo}" if per_ciclo is not None and int(per_ciclo) > 1 else ""
+
+    if pat_in is not None:
+        ax_p.axvline(
+            int(pat_in) - 0.5,
+            color="tab:orange",
+            ls="--",
+            lw=1.5,
+            label=f"Padrão (ext. {pat_out}{per_tag})",
+        )
+    if conv_in is not None:
+        ax_p.axvline(
+            int(conv_in) - 0.5,
+            color="tab:green",
+            ls="--",
+            lw=1.5,
+            label=f"Convergência (ext. {conv_out})",
+        )
+
     ax_p.axhline(p_max_dbm, color="r", ls="--", lw=0.9, label=f"P_max ({p_max_dbm:g} dBm)")
     ax_p.axhline(p_min_dbm, color="k", ls="--", lw=0.9, label=f"P_min ({p_min_dbm:g} dBm)")
     ax_p.set_title(f"Convergência da Potência de Transmissão (Dual-Loop PC) {titulo_extra}", fontweight="bold")
@@ -728,6 +752,23 @@ def plotar_convergencia_dual_loop(
     it_outer = np.arange(tgt.shape[0])
     for k in range(K):
         ax_t.step(it_outer, tgt[:, k], where="post", color=cores[k], lw=1.6, label=ue_labels[k])
+
+    if pat_out is not None:
+        ax_t.axvline(
+            int(pat_out),
+            color="tab:orange",
+            ls="--",
+            lw=1.5,
+            label=f"Padrão (it. {pat_out}{per_tag})",
+        )
+    if conv_out is not None:
+        ax_t.axvline(
+            int(conv_out),
+            color="tab:green",
+            ls="--",
+            lw=1.5,
+            label=f"Convergência (it. {conv_out})",
+        )
 
     ax_t.axhline(GAMMA_MAX_DB, color="r", ls="--", lw=0.9, label=f"Teto ({GAMMA_MAX_DB:g} dB)")
     ax_t.axhline(GAMMA_MIN_DB, color="k", ls="--", lw=0.9, label=f"Outage ({GAMMA_MIN_DB:g} dB)")

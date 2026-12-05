@@ -269,7 +269,9 @@ def _evaluate_single_realization(
             beam_angles_rad = phi[np.arange(K), serving_ap]
 
     G_raw = _build_full_spatial_gain_matrix(gains, serving_ap, serving_beam, Gm, adaptive)
-    same_ch = (channels[:, None] == channels[None, :]) | is_aggregated[:, None] | is_aggregated[None, :]
+    same_ch = (
+        (channels[:, None] == channels[None, :]) | is_aggregated[:, None] | is_aggregated[None, :]
+    )
     G_eff = np.where(same_ch, G_raw, 0.0)
 
     bw_ch = config.bw_channel_hz
@@ -494,7 +496,9 @@ def run_single_snapshot(
         p_dbm = float(10.0 * np.log10(p_w * 1000.0)) if not is_blocked else -np.inf
         s_lin = float(sinr_lin[k])
         s_db = float(10.0 * np.log10(max(s_lin, 1e-12))) if not is_blocked else -np.inf
-        snr_db = float(10.0 * np.log10(max(float(snr_lin[k]), 1e-12))) if not is_blocked else -np.inf
+        snr_db = (
+            float(10.0 * np.log10(max(float(snr_lin[k]), 1e-12))) if not is_blocked else -np.inf
+        )
         rx_g_db = float(10.0 * np.log10(max(float(diag_g[k]), 1e-30)))
 
         if is_blocked:
@@ -559,9 +563,7 @@ def run_single_snapshot(
     ee_mbit_j = (sum_cap_mbps / tot_p_w) if tot_p_w > 0.0 else 0.0
     outage_pct = float(np.mean(outage_mask) * 100.0) if K > 0 else 0.0
     fairness = jain_fairness(cap_mbps)
-    ase = area_spectrum_efficiency(
-        ev["sum_cap_bps"], config.channel.b_total_hz, config.area_m**2
-    )
+    ase = area_spectrum_efficiency(ev["sum_cap_bps"], config.channel.b_total_hz, config.area_m**2)
 
     heatmap_data = (
         compute_coverage_heatmap(
@@ -1243,8 +1245,8 @@ def simular_scichal4a(
     gamma_tar_init: float = GAMMA_TAR_INIT,
     gamma_max_db: float = GAMMA_MAX_DB,
     gamma_min_db: float = GAMMA_MIN_DB,
-    t_outer: int = 35,
-    t_inner: int = 25,
+    t_outer: int = 150,
+    t_inner: int = 50,
     tol_db: float = 0.5,
     aoa_err_deg: float = 0.0,
     seed: Optional[int] = None,

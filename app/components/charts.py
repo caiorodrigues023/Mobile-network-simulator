@@ -1424,6 +1424,61 @@ def build_convergence_figures(
         fig_p.add_vline(x=mk - 0.5, line_dash="dot", line_color="rgba(148,163,184,0.35)", line_width=1)
         fig_s.add_vline(x=mk - 0.5, line_dash="dot", line_color="rgba(148,163,184,0.35)", line_width=1)
 
+    # Linhas tracejadas: identificação do padrão e confirmação da convergência (Dual-Loop)
+    pat_in = hist.get("pattern_inner_idx")
+    pat_out = hist.get("pattern_outer_idx")
+    conv_in = hist.get("converged_inner_idx")
+    conv_out = hist.get("converged_outer_idx")
+    per_ciclo = hist.get("periodo_ciclo")
+    per_tag = f", p={per_ciclo}" if per_ciclo is not None and int(per_ciclo) > 1 else ""
+
+    if pat_in is not None:
+        x_pat_in = int(pat_in) - 0.5
+        lbl_pat_in = f"Padrão (ext. {int(pat_out)}{per_tag})" if pat_out is not None else "Padrão"
+        for fig_x in (fig_p, fig_s):
+            fig_x.add_vline(
+                x=x_pat_in,
+                line_dash="dash",
+                line_color="#f59e0b",
+                line_width=2.0,
+                annotation_text=lbl_pat_in,
+                annotation_position="top left",
+                annotation_font_color="#f59e0b",
+            )
+    if conv_in is not None:
+        x_conv_in = int(conv_in) - 0.5
+        lbl_conv_in = f"Convergência (ext. {int(conv_out)})" if conv_out is not None else "Convergência"
+        for fig_x in (fig_p, fig_s):
+            fig_x.add_vline(
+                x=x_conv_in,
+                line_dash="dash",
+                line_color="#22c55e",
+                line_width=2.0,
+                annotation_text=lbl_conv_in,
+                annotation_position="top left",
+                annotation_font_color="#22c55e",
+            )
+    if pat_out is not None:
+        fig_t.add_vline(
+            x=int(pat_out),
+            line_dash="dash",
+            line_color="#f59e0b",
+            line_width=2.0,
+            annotation_text=f"Padrão (it. {int(pat_out)}{per_tag})",
+            annotation_position="top left",
+            annotation_font_color="#f59e0b",
+        )
+    if conv_out is not None:
+        fig_t.add_vline(
+            x=int(conv_out),
+            line_dash="dash",
+            line_color="#22c55e",
+            line_width=2.0,
+            annotation_text=f"Convergência (it. {int(conv_out)})",
+            annotation_position="top left",
+            annotation_font_color="#22c55e",
+        )
+
     p_max_ref = 10.0 ** (p_max_dbm / 10.0) if power_unit == "mw" else p_max_dbm
     p_min_ref = 10.0 ** (p_min_dbm / 10.0) if power_unit == "mw" else p_min_dbm
     unit_lbl = "mW" if power_unit == "mw" else "dBm"

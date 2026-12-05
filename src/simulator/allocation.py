@@ -413,12 +413,31 @@ def DPC_Dual_Loop_Vectorized(
     BONUS_BLOCK = 3  # repetições extras exigidas após um UE ser desligado
 
     # =====================================================================
-    # LOOP INTERNO (UD-DPC) - PARADA BASEADA NO SINR TARGET
+    # LOOP INTERNO (UD-DPC) - PARADA POR SINR TARGET OU CICLO DE POTÊNCIA
     # =====================================================================
+    # Passos extras após a 1ª repetição de P_dbm (4 ≈ 3 voltas completas no
+    # zigue-zague de período 2, mantendo a oscilação visível nos gráficos).
+    # O alinhamento `(limit - step) % periodo_p == 0` devolve exatamente o
+    # mesmo P_dbm que rodar todas as `limit` iterações (zero viés no MC).
+    INNER_CYCLE_EXTRA = 4
+
     def _ud_dpc(P_dbm, active, gamma_tar, limit):
         gamma_tar_lin = np.exp(gamma_tar * _LN10_DIV10)
+        vistos_p: dict[bytes, int] = {}
+        periodo_p: Optional[int] = None
+        reps = 0
 
-        for _ in range(limit):
+        for step in range(limit):
+            chave_p = (np.round(P_dbm, 6) + 0.0).tobytes()
+            if chave_p in vistos_p:
+                if periodo_p is None:
+                    periodo_p = step - vistos_p[chave_p]
+                reps += 1
+                if reps > INNER_CYCLE_EXTRA and (limit - step) % periodo_p == 0:
+                    break
+            else:
+                vistos_p[chave_p] = step
+
             p_watts = np.where(active, _dbm_to_w(P_dbm), 0.0)
             rx_tot = G_eff @ p_watts
             rx_util = diag_G * p_watts
@@ -454,6 +473,10 @@ def DPC_Dual_Loop_Vectorized(
     periodo_ant = None  # período da repetição anterior
     bonus = 0  # repetições extras exigidas após bloqueio de UE
     periodo = None  # período do ciclo detectado (1 = ponto fixo)
+    padrao_outer_idx: Optional[int] = None
+    padrao_inner_idx: Optional[int] = None
+    conv_outer_idx: Optional[int] = None
+    conv_inner_idx: Optional[int] = None
     convergiu = False
     outer_idx = 0
 
@@ -506,6 +529,8 @@ def DPC_Dual_Loop_Vectorized(
             vistos.clear()
             confirmacoes = 0
             periodo_ant = None
+            padrao_outer_idx = None
+            padrao_inner_idx = None
             bonus = BONUS_BLOCK
 
         # chave do estado = metas de todos os UEs + conjunto ativo
@@ -515,11 +540,18 @@ def DPC_Dual_Loop_Vectorized(
         if chave in vistos:
             periodo = pos - vistos[chave]
             # só conta se o período for o mesmo da repetição anterior
-            confirmacoes = confirmacoes + 1 if periodo == periodo_ant else 1
+            if periodo == periodo_ant:
+                confirmacoes += 1
+            else:
+                confirmacoes = 1
+                padrao_outer_idx = outer_idx
+                padrao_inner_idx = len(hist["power_w"]) if hist is not None else None
             periodo_ant = periodo
         else:
             confirmacoes = 0
             periodo_ant = None
+            padrao_outer_idx = None
+            padrao_inner_idx = None
 
         vistos[chave] = pos
         lista_tar.append(gamma_tar.copy())
@@ -531,6 +563,8 @@ def DPC_Dual_Loop_Vectorized(
             if confirmacoes >= exigido:
                 periodo = periodo_ant
                 convergiu = True
+                conv_outer_idx = outer_idx
+                conv_inner_idx = len(hist["power_w"]) if hist is not None else None
                 break
 
     # =====================================================================
@@ -554,6 +588,10 @@ def DPC_Dual_Loop_Vectorized(
     if hist is not None:
         hist["convergiu"] = convergiu
         hist["periodo_ciclo"] = periodo if convergiu else None
+        hist["pattern_outer_idx"] = padrao_outer_idx if convergiu else None
+        hist["pattern_inner_idx"] = padrao_inner_idx if convergiu else None
+        hist["converged_outer_idx"] = conv_outer_idx if convergiu else None
+        hist["converged_inner_idx"] = conv_inner_idx if convergiu else None
 
     # =====================================================================
     # AVALIAÇÃO FINAL (UEs bloqueados em 0 W)
