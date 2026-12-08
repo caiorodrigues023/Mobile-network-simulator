@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Literal, Optional
 
 import numpy as np
 
@@ -345,6 +345,263 @@ class SimulationConfig:
 
     @classmethod
     def from_json(cls, raw: str) -> SimulationConfig:
+        return cls.from_dict(json.loads(raw))
+
+
+@dataclass
+class DynamicSimConfig:
+    """
+    Configuração do simulador dinâmico passo a passo (Parte 1 — R1 a R9).
+
+    Cobre geometria, canal AR-1 (shadowing em Neper + fast fading complexo Jakes),
+    mobilidade 2D com curvas ±45°, antena Omni/SMB, medição com ruído gaussiano e
+    filtro L3, evento A3 com histerese/TTT/lag explícito ΔT, RLF opcional,
+    warm-up e opções de log (serializável em JSON).
+    """
+
+    # Cenário (R1)
+    M: int = 16
+    K: int = 16
+    area_m: float = AREA_SIZE
+    d_0: float = D_0
+    margin_m: Optional[float] = None
+    dt_s: float = 0.01
+    t_sim_s: float = 300.0
+    warmup_s: float = 5.0
+    seed: int = 42
+    log_stride: int = 1
+    log_raw_rssi: bool = False  # reservado para logger do Passo 3
+
+    # Canal dinâmico AR-1 (R3) — sigma_x estritamente em Neper
+    pathloss_exp: float = PATHLOSS_EXP
+    k_const: float = K_CONST
+    b_total_hz: float = B_TOTAL
+    k_0: float = K_0
+    use_shadowing: bool = True
+    sigma_x: float = SIGMA_X
+    use_rayleigh: bool = True
+    sigma_r: float = SIGMA_R
+    d_corr_m: float = 20.0
+    carrier_hz: float = 3.5e9
+    rho_s_override: Optional[float] = None
+    rho_f_override: Optional[float] = None
+    abs_jakes: bool = False
+
+    # Mobilidade 2D (R2)
+    velocity_kmh: float = 50.0
+    mixed_velocities_kmh: Optional[tuple[float, ...]] = None
+    t_dir_s: float = 5.0
+    t_dir_range_s: Optional[tuple[float, float]] = None
+    p_turn: float = 0.2
+    turn_angle_deg: float = 45.0
+    turn_angle_mode: Literal["discrete", "continuous"] = "discrete"
+
+    # Antena e medição (R4)
+    antenna_model: Literal["omni", "smb"] = "omni"
+    L: int = 8
+    J: int = 8
+    est_noise_std_db: float = 0.0
+    l3_alpha: float = 0.2
+    meas_period_s: Optional[float] = None
+    p_ref_dbm: Optional[float] = None
+    expert_mode: Literal["large_scale", "instant"] = "large_scale"
+
+    # Handover & Beam Switching (R6)
+    hysteresis_db: float = 3.0
+    ttt_ms: float = 80.0
+    ho_lag_ms: float = 100.0
+    beam_hysteresis_db: float = 1.0
+    beam_lag_ms: Optional[float] = None
+    enable_rlf_ho: bool = False
+    rlf_window_ms: float = 200.0
+    ping_pong_window_s: float = 1.0
+    outage_sinr_db: float = GAMMA_MIN_DB
+    gamma_max_db: float = GAMMA_MAX_DB
+    apply_physical_limits: bool = True
+
+    # Controle de potência (R5)
+    power_mode: Literal["fixed", "dpc_fixed", "dual_loop"] = "fixed"
+    p_fixed_dbm: float = P_MAX_DBM
+
+    # Telemetria (R7)
+    save_logs: bool = True
+    record_expert: bool = True
+
+    def __post_init__(self) -> None:
+        self.M = int(self.M)
+        self.K = int(self.K)
+        self.L = int(self.L)
+        self.J = int(self.J)
+        self.seed = int(self.seed)
+        self.log_stride = int(self.log_stride)
+
+        if self.M < 1:
+            raise ValueError(f"M deve ser >= 1, recebido {self.M}")
+        if self.K < 1:
+            raise ValueError(f"K deve ser >= 1, recebido {self.K}")
+        if self.area_m <= 0.0:
+            raise ValueError(f"area_m deve ser > 0, recebido {self.area_m}")
+        if self.d_0 <= 0.0:
+            raise ValueError(f"d_0 deve ser > 0, recebido {self.d_0}")
+        if self.margin_m is not None:
+            self.margin_m = float(self.margin_m)
+            if self.margin_m < 0.0 or 2.0 * self.margin_m >= self.area_m:
+                raise ValueError(f"margin_m inválido ({self.margin_m}) para area_m={self.area_m}")
+        if self.dt_s <= 0.0:
+            raise ValueError(f"dt_s deve ser > 0, recebido {self.dt_s}")
+        if self.t_sim_s < self.dt_s:
+            raise ValueError(f"t_sim_s ({self.t_sim_s}) deve ser >= dt_s ({self.dt_s})")
+        if self.warmup_s < 0.0 or self.warmup_s >= self.t_sim_s:
+            raise ValueError(
+                f"warmup_s ({self.warmup_s}) deve estar em [0, t_sim_s={self.t_sim_s})"
+            )
+        if self.log_stride < 1:
+            raise ValueError(f"log_stride deve ser >= 1, recebido {self.log_stride}")
+
+        if self.pathloss_exp <= 0.0 or self.k_const <= 0.0:
+            raise ValueError("pathloss_exp e k_const devem ser > 0.")
+        if self.b_total_hz <= 0.0 or self.k_0 <= 0.0:
+            raise ValueError("b_total_hz e k_0 devem ser > 0.")
+        if self.sigma_x < 0.0:
+            raise ValueError(f"sigma_x deve ser >= 0, recebido {self.sigma_x}")
+        if self.sigma_r <= 0.0:
+            raise ValueError(f"sigma_r deve ser > 0, recebido {self.sigma_r}")
+        if self.d_corr_m <= 0.0:
+            raise ValueError(f"d_corr_m deve ser > 0, recebido {self.d_corr_m}")
+        if self.carrier_hz < 0.0:
+            raise ValueError(f"carrier_hz deve ser >= 0, recebido {self.carrier_hz}")
+        if self.rho_s_override is not None and not (-1.0 <= self.rho_s_override <= 1.0):
+            raise ValueError(f"rho_s_override deve estar em [-1, 1], recebido {self.rho_s_override}")
+        if self.rho_f_override is not None and not (-1.0 <= self.rho_f_override <= 1.0):
+            raise ValueError(f"rho_f_override deve estar em [-1, 1], recebido {self.rho_f_override}")
+
+        if self.velocity_kmh < 0.0:
+            raise ValueError(f"velocity_kmh deve ser >= 0, recebido {self.velocity_kmh}")
+        if self.mixed_velocities_kmh is not None:
+            self.mixed_velocities_kmh = tuple(float(v) for v in self.mixed_velocities_kmh)
+            if len(self.mixed_velocities_kmh) != self.K:
+                raise ValueError(
+                    f"mixed_velocities_kmh deve ter tamanho K={self.K}, "
+                    f"recebido {len(self.mixed_velocities_kmh)}"
+                )
+            if any(v < 0.0 for v in self.mixed_velocities_kmh):
+                raise ValueError("Todos os valores de mixed_velocities_kmh devem ser >= 0.")
+        if self.t_dir_s <= 0.0:
+            raise ValueError(f"t_dir_s deve ser > 0, recebido {self.t_dir_s}")
+        if self.t_dir_range_s is not None:
+            if len(self.t_dir_range_s) != 2:
+                raise ValueError("t_dir_range_s deve ser uma tupla (t_min, t_max).")
+            t_lo, t_hi = float(self.t_dir_range_s[0]), float(self.t_dir_range_s[1])
+            if t_lo <= 0.0 or t_hi < t_lo:
+                raise ValueError(f"t_dir_range_s inválido: {self.t_dir_range_s!r}")
+            self.t_dir_range_s = (t_lo, t_hi)
+        if not (0.0 <= self.p_turn <= 1.0):
+            raise ValueError(f"p_turn deve estar em [0, 1], recebido {self.p_turn}")
+        if self.turn_angle_deg < 0.0:
+            raise ValueError(f"turn_angle_deg deve ser >= 0, recebido {self.turn_angle_deg}")
+        if self.turn_angle_mode not in ("discrete", "continuous"):
+            raise ValueError(f"turn_angle_mode inválido: {self.turn_angle_mode!r}")
+
+        if self.antenna_model not in ("omni", "smb"):
+            raise ValueError(f"antenna_model deve ser 'omni' ou 'smb', recebido {self.antenna_model!r}")
+        if self.L < 1 or self.J < 1:
+            raise ValueError(f"L e J devem ser >= 1, recebidos L={self.L}, J={self.J}")
+        if self.est_noise_std_db < 0.0:
+            raise ValueError(f"est_noise_std_db deve ser >= 0, recebido {self.est_noise_std_db}")
+        if not (0.0 < self.l3_alpha <= 1.0):
+            raise ValueError(f"l3_alpha deve estar em (0, 1], recebido {self.l3_alpha}")
+        if self.meas_period_s is not None and self.meas_period_s < self.dt_s - 1e-12:
+            raise ValueError(
+                f"meas_period_s ({self.meas_period_s}) deve ser >= dt_s ({self.dt_s})"
+            )
+        if self.expert_mode not in ("large_scale", "instant"):
+            raise ValueError(f"expert_mode inválido: {self.expert_mode!r}")
+
+        if self.hysteresis_db < 0.0 or self.ttt_ms < 0.0 or self.ho_lag_ms < 0.0:
+            raise ValueError("hysteresis_db, ttt_ms e ho_lag_ms devem ser >= 0.")
+        if self.beam_hysteresis_db < 0.0:
+            raise ValueError(f"beam_hysteresis_db deve ser >= 0, recebido {self.beam_hysteresis_db}")
+        if self.beam_lag_ms is not None and self.beam_lag_ms < 0.0:
+            raise ValueError(f"beam_lag_ms deve ser >= 0, recebido {self.beam_lag_ms}")
+        if self.rlf_window_ms <= 0.0:
+            raise ValueError(f"rlf_window_ms deve ser > 0, recebido {self.rlf_window_ms}")
+        if self.ping_pong_window_s < 0.0:
+            raise ValueError(f"ping_pong_window_s deve ser >= 0, recebido {self.ping_pong_window_s}")
+        if self.outage_sinr_db >= self.gamma_max_db:
+            raise ValueError(
+                f"outage_sinr_db ({self.outage_sinr_db}) deve ser < gamma_max_db ({self.gamma_max_db})"
+            )
+        if self.power_mode not in ("fixed", "dpc_fixed", "dual_loop"):
+            raise ValueError(f"power_mode inválido: {self.power_mode!r}")
+
+    @property
+    def n_steps(self) -> int:
+        return max(1, int(round(self.t_sim_s / self.dt_s)))
+
+    @property
+    def warmup_steps(self) -> int:
+        return min(self.n_steps - 1, max(0, int(round(self.warmup_s / self.dt_s))))
+
+    @property
+    def j_eff(self) -> int:
+        return 1 if self.antenna_model == "omni" else self.J
+
+    @property
+    def noise_power_w(self) -> float:
+        return self.b_total_hz * self.k_0
+
+    @property
+    def effective_p_ref_dbm(self) -> float:
+        return self.p_fixed_dbm if self.p_ref_dbm is None else float(self.p_ref_dbm)
+
+    @property
+    def effective_beam_lag_ms(self) -> float:
+        return self.ho_lag_ms if self.beam_lag_ms is None else float(self.beam_lag_ms)
+
+    @property
+    def ho_lag_steps(self) -> int:
+        return int(round((self.ho_lag_ms / 1000.0) / self.dt_s))
+
+    @property
+    def beam_lag_steps(self) -> int:
+        return int(round((self.effective_beam_lag_ms / 1000.0) / self.dt_s))
+
+    @property
+    def ttt_steps(self) -> int:
+        return int(round((self.ttt_ms / 1000.0) / self.dt_s))
+
+    @property
+    def meas_stride(self) -> int:
+        if self.meas_period_s is None:
+            return 1
+        return max(1, int(round(self.meas_period_s / self.dt_s)))
+
+    @property
+    def rlf_steps(self) -> int:
+        return max(1, int(round((self.rlf_window_ms / 1000.0) / self.dt_s)))
+
+    @property
+    def ping_pong_steps(self) -> int:
+        return int(round(self.ping_pong_window_s / self.dt_s))
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def to_json(self, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DynamicSimConfig:
+        d = dict(data)
+        if d.get("mixed_velocities_kmh") is not None:
+            d["mixed_velocities_kmh"] = tuple(float(v) for v in d["mixed_velocities_kmh"])
+        if d.get("t_dir_range_s") is not None:
+            r = d["t_dir_range_s"]
+            d["t_dir_range_s"] = (float(r[0]), float(r[1]))
+        return cls(**d)
+
+    @classmethod
+    def from_json(cls, raw: str) -> DynamicSimConfig:
         return cls.from_dict(json.loads(raw))
 
 

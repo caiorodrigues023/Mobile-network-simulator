@@ -44,6 +44,14 @@ from .config import (
     MODEL_LABELS,
     PLOTLY_COLORS,
 )
+from .dynamic_sim import (
+    ACTION_COLUMNS,
+    EVENT_COLUMNS,
+    KPI_COLUMNS,
+    SERV_RSSI_COLUMNS,
+    DynamicSimResult,
+    run_dynamic_simulation,
+)
 from .entities import AP, UE
 from .handover import HANDOVER_REGISTRY, run_handover_simulation, run_network_handover
 from .metrics import (
@@ -67,6 +75,14 @@ from .mobility import (
     run_network_mobility_tradeoff,
     step_mobility_state,
 )
+from .policies import (
+    FixedPowerPolicy,
+    MobilityPolicy,
+    PolicyCommand,
+    PolicyObservation,
+    PowerPolicy,
+    ReactiveA3Policy,
+)
 from .rng import DynamicRngStreams
 from .runner import (
     aplicar_controle_potencia,
@@ -87,6 +103,7 @@ from .schemas import (
     AntennaConfig,
     APSnapshot,
     ChannelConfig,
+    DynamicSimConfig,
     HandoverConfig,
     HandoverResult,
     MobilityConfig,
@@ -126,6 +143,7 @@ __all__ = [
     "MobilityConfig",
     "HandoverConfig",
     "SimulationConfig",
+    "DynamicSimConfig",
     "UESnapshot",
     "APSnapshot",
     "SnapshotResult",
@@ -181,6 +199,19 @@ __all__ = [
     "area_spectrum_efficiency",
     # rng
     "DynamicRngStreams",
+    # dynamic sim & policies (Step 2)
+    "DynamicSimResult",
+    "run_dynamic_simulation",
+    "SERV_RSSI_COLUMNS",
+    "KPI_COLUMNS",
+    "ACTION_COLUMNS",
+    "EVENT_COLUMNS",
+    "PolicyObservation",
+    "PolicyCommand",
+    "MobilityPolicy",
+    "PowerPolicy",
+    "FixedPowerPolicy",
+    "ReactiveA3Policy",
     # mobility & handover
     "TRACKING_REGISTRY",
     "DynamicMobilityState",
