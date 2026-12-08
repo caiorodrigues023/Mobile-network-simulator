@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional
+from dataclasses import dataclass
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
@@ -1000,3 +1001,254 @@ def run_network_mobility_tradeoff(
                     }
                 )
     return rows
+
+
+# ---------------------------------------------------------------------------
+# Motor de Mobilidade 2D Passo a Passo com Curvas ±45° (Requisito R2)
+# ---------------------------------------------------------------------------
+
+
+def _sample_turn_interval_steps(
+    n: int,
+    dt_s: float,
+    t_dir_s: float,
+    t_dir_range_s: Optional[tuple[float, float]],
+    rng: Optional[np.random.Generator],
+) -> np.ndarray:
+    """Retorna vetor (n,) int64 com o número de passos até a próxima decisão de curva."""
+    if n == 0:
+        return np.zeros(0, dtype=np.int64)
+    if t_dir_range_s is not None:
+        if len(t_dir_range_s) != 2:
+            raise ValueError(f"t_dir_range_s deve ter 2 elementos, recebido {t_dir_range_s!r}")
+        t_min, t_max = float(t_dir_range_s[0]), float(t_dir_range_s[1])
+        if t_min <= 0.0 or t_max < t_min:
+            raise ValueError(f"t_dir_range_s inválido: {t_dir_range_s!r}")
+        lo_steps = max(1, int(round(t_min / dt_s)))
+        hi_steps = max(lo_steps, int(round(t_max / dt_s)))
+        if lo_steps == hi_steps:
+            return np.full(n, lo_steps, dtype=np.int64)
+        gen = rng if rng is not None else np.random.default_rng()
+        return gen.integers(lo_steps, hi_steps + 1, size=n, dtype=np.int64)
+
+    t_dir_f = float(t_dir_s)
+    if t_dir_f <= 0.0:
+        raise ValueError(f"t_dir_s deve ser > 0, recebido {t_dir_s}")
+    fixed_steps = max(1, int(round(t_dir_f / dt_s)))
+    return np.full(n, fixed_steps, dtype=np.int64)
+
+
+@dataclass
+class DynamicMobilityState:
+    """Estado cinemático 2D vetorizado de K UEs dentro de `[lo, hi]²`."""
+
+    xy: np.ndarray  # (K, 2) float64 [m]
+    heading_rad: np.ndarray  # (K,) float64 em [-π, π] [rad]
+    speed_ms: np.ndarray  # (K,) float64 [m/s]
+    next_turn_step: np.ndarray  # (K,) int64
+    lo: float
+    hi: float
+    step_idx: int = 0
+
+
+def init_mobility_state(
+    K: int,
+    ap_xy: np.ndarray,
+    area_m: float,
+    velocity_kmh: float | Sequence[float] | np.ndarray,
+    dt_s: float,
+    d_0: float = D_0,
+    margin: Optional[float] = None,
+    t_dir_s: float = 5.0,
+    t_dir_range_s: Optional[tuple[float, float]] = None,
+    init_xy: Optional[np.ndarray] = None,
+    init_heading_rad: Optional[np.ndarray] = None,
+    rng_init: Optional[np.random.Generator] = None,
+    rng_mobility: Optional[np.random.Generator] = None,
+) -> DynamicMobilityState:
+    """
+    Inicializa posições, direções e velocidades de `K` UEs dentro de `[lo, hi]²`
+    para o motor dinâmico passo a passo (Requisito R2).
+
+    `rng_init` controla posições e ângulos iniciais; `rng_mobility` é usado apenas
+    quando `t_dir_range_s` sorteia intervalos de curva aleatórios.
+    """
+    n_k = int(K)
+    area_f = float(area_m)
+    dt_f = float(dt_s)
+    d0_f = float(d_0)
+    if n_k < 0:
+        raise ValueError(f"K deve ser >= 0, recebido {K}")
+    if area_f <= 0.0:
+        raise ValueError(f"area_m deve ser > 0, recebido {area_m}")
+    if dt_f <= 0.0:
+        raise ValueError(f"dt_s deve ser > 0, recebido {dt_s}")
+
+    if margin is None:
+        margin_f = max(d0_f * 2.0, min(15.0, area_f * 0.02))
+    else:
+        margin_f = float(margin)
+    if margin_f < 0.0:
+        raise ValueError(f"margin deve ser >= 0, recebido {margin}")
+    lo, hi = margin_f, area_f - margin_f
+    if lo >= hi:
+        raise ValueError(f"Margem {margin_f} incompatível com area_m={area_f} (lo={lo} >= hi={hi})")
+
+    v_arr = np.asarray(velocity_kmh, dtype=float)
+    if v_arr.ndim == 0:
+        speed_ms = np.full(n_k, float(v_arr) / 3.6, dtype=float)
+    elif v_arr.ndim == 1 and v_arr.shape[0] == n_k:
+        speed_ms = (v_arr / 3.6).astype(float, copy=True)
+    else:
+        raise ValueError(
+            f"velocity_kmh deve ser escalar ou 1D de tamanho K={n_k}, recebido shape={v_arr.shape}"
+        )
+    if np.any(speed_ms < 0.0):
+        raise ValueError("velocity_kmh deve ser >= 0 para todos os UEs.")
+
+    if n_k == 0:
+        return DynamicMobilityState(
+            xy=np.zeros((0, 2), dtype=float),
+            heading_rad=np.zeros(0, dtype=float),
+            speed_ms=speed_ms,
+            next_turn_step=np.zeros(0, dtype=np.int64),
+            lo=lo,
+            hi=hi,
+            step_idx=0,
+        )
+
+    ap_arr = np.asarray(ap_xy, dtype=float)
+    gen_init = rng_init if rng_init is not None else np.random.default_rng()
+
+    if init_xy is not None:
+        xy = np.array(init_xy, dtype=float, copy=True)
+        if xy.shape != (n_k, 2):
+            raise ValueError(f"init_xy deve ter shape ({n_k}, 2), recebido {xy.shape}")
+        if np.any(xy < lo) or np.any(xy > hi):
+            raise ValueError(f"init_xy deve estar dentro de [{lo}, {hi}]².")
+    else:
+        xy = gen_init.uniform(lo, hi, size=(n_k, 2))
+        if ap_arr.size > 0 and d0_f > 0.0:
+            for _ in range(20):
+                dists = np.linalg.norm(xy[:, None, :] - ap_arr[None, :, :], axis=2)
+                too_close = np.any(dists < d0_f, axis=1)
+                if not np.any(too_close):
+                    break
+                xy[too_close] = gen_init.uniform(lo, hi, size=(int(np.sum(too_close)), 2))
+
+    if init_heading_rad is not None:
+        heading = _wrap_angle_diff(np.array(init_heading_rad, dtype=float, copy=True))
+        if heading.shape != (n_k,):
+            raise ValueError(
+                f"init_heading_rad deve ter shape ({n_k},), recebido {heading.shape}"
+            )
+    else:
+        heading = gen_init.uniform(-np.pi, np.pi, size=n_k)
+
+    next_turn = _sample_turn_interval_steps(n_k, dt_f, t_dir_s, t_dir_range_s, rng_mobility)
+    return DynamicMobilityState(
+        xy=xy,
+        heading_rad=heading,
+        speed_ms=speed_ms,
+        next_turn_step=next_turn,
+        lo=lo,
+        hi=hi,
+        step_idx=0,
+    )
+
+
+def step_mobility_state(
+    state: DynamicMobilityState,
+    dt_s: float,
+    t_dir_s: float = 5.0,
+    t_dir_range_s: Optional[tuple[float, float]] = None,
+    p_turn: float = 0.2,
+    turn_angle_deg: float = 45.0,
+    turn_angle_mode: str = "discrete",
+    rng_mobility: Optional[np.random.Generator] = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Avança `state` em 1 passo `dt_s` (atualização in-place) com curvas
+    probabilísticas (`"discrete"` ±angle ou `"continuous"` U[-angle, +angle])
+    e reflexão elástica nas bordas `[state.lo, state.hi]²` (tratando quinas).
+
+    Retorna: `(xy (K, 2), turned_mask (K,), bounced_mask (K,))`.
+    """
+    dt_f = float(dt_s)
+    p_turn_f = float(p_turn)
+    angle_deg_f = float(turn_angle_deg)
+    if dt_f <= 0.0:
+        raise ValueError(f"dt_s deve ser > 0, recebido {dt_s}")
+    if not (0.0 <= p_turn_f <= 1.0):
+        raise ValueError(f"p_turn deve estar em [0, 1], recebido {p_turn}")
+    if angle_deg_f < 0.0:
+        raise ValueError(f"turn_angle_deg deve ser >= 0, recebido {turn_angle_deg}")
+    if turn_angle_mode not in ("discrete", "continuous"):
+        raise ValueError(
+            f"turn_angle_mode deve ser 'discrete' ou 'continuous', recebido {turn_angle_mode!r}"
+        )
+
+    K = state.xy.shape[0]
+    state.step_idx += 1
+    if K == 0:
+        empty_b = np.zeros(0, dtype=bool)
+        return state.xy, empty_b, empty_b
+
+    turned = np.zeros(K, dtype=bool)
+    due_idx = np.flatnonzero(state.step_idx >= state.next_turn_step)
+    if due_idx.size > 0:
+        gen_m = rng_mobility if rng_mobility is not None else np.random.default_rng()
+        will_turn = gen_m.random(due_idx.size) < p_turn_f
+        turn_idx = due_idx[will_turn]
+        if turn_idx.size > 0:
+            angle_rad = np.deg2rad(angle_deg_f)
+            if turn_angle_mode == "discrete":
+                signs = np.where(gen_m.random(turn_idx.size) < 0.5, 1.0, -1.0)
+                delta = signs * angle_rad
+            else:
+                delta = gen_m.uniform(-angle_rad, angle_rad, size=turn_idx.size)
+            state.heading_rad[turn_idx] = _wrap_angle_diff(state.heading_rad[turn_idx] + delta)
+            turned[turn_idx] = True
+
+        intervals = _sample_turn_interval_steps(
+            due_idx.size, dt_f, t_dir_s, t_dir_range_s, gen_m
+        )
+        state.next_turn_step[due_idx] = state.step_idx + intervals
+
+    vx = state.speed_ms * np.cos(state.heading_rad)
+    vy = state.speed_ms * np.sin(state.heading_rad)
+    x = state.xy[:, 0] + dt_f * vx
+    y = state.xy[:, 1] + dt_f * vy
+
+    lo, hi = state.lo, state.hi
+    bounced = np.zeros(K, dtype=bool)
+    while True:
+        low_x = x < lo
+        high_x = x > hi
+        low_y = y < lo
+        high_y = y > hi
+        if not (np.any(low_x) or np.any(high_x) or np.any(low_y) or np.any(high_y)):
+            break
+        if np.any(low_x):
+            x = np.where(low_x, 2.0 * lo - x, x)
+            vx = np.where(low_x, -vx, vx)
+            bounced |= low_x
+        if np.any(high_x):
+            x = np.where(high_x, 2.0 * hi - x, x)
+            vx = np.where(high_x, -vx, vx)
+            bounced |= high_x
+        if np.any(low_y):
+            y = np.where(low_y, 2.0 * lo - y, y)
+            vy = np.where(low_y, -vy, vy)
+            bounced |= low_y
+        if np.any(high_y):
+            y = np.where(high_y, 2.0 * hi - y, y)
+            vy = np.where(high_y, -vy, vy)
+            bounced |= high_y
+
+    state.xy[:, 0] = x
+    state.xy[:, 1] = y
+    if np.any(bounced):
+        state.heading_rad = np.where(bounced, np.arctan2(vy, vx), state.heading_rad)
+
+    return state.xy, turned, bounced

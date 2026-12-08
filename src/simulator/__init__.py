@@ -25,13 +25,17 @@ from .antennas import (
     ula_2d_gain,
 )
 from .channel import (
+    DynamicChannelState,
     adaptive_gains,
     adaptive_gains_vec,
     angle_matrix,
+    compute_ar1_coefficients,
     distance_matrix,
     gain_matrix,
     gerar_rayleigh,
     gerar_shadowing,
+    init_dynamic_channel,
+    step_dynamic_channel,
 )
 from .config import (
     ALLOCATION_LABELS,
@@ -53,13 +57,17 @@ from .metrics import (
 )
 from .mobility import (
     TRACKING_REGISTRY,
+    DynamicMobilityState,
     generate_network_trajectories,
+    init_mobility_state,
     run_mobile_sdma,
     run_mobility_scenario,
     run_mobility_tradeoff_study,
     run_network_mobility,
     run_network_mobility_tradeoff,
+    step_mobility_state,
 )
+from .rng import DynamicRngStreams
 from .runner import (
     aplicar_controle_potencia,
     cenario_aleatorio,
@@ -141,6 +149,10 @@ __all__ = [
     "compute_antenna_gain_matrix",
     "compute_beam_lobe_xy",
     # channel
+    "DynamicChannelState",
+    "compute_ar1_coefficients",
+    "init_dynamic_channel",
+    "step_dynamic_channel",
     "distance_matrix",
     "angle_matrix",
     "gerar_shadowing",
@@ -167,8 +179,13 @@ __all__ = [
     "evaluate_physical_kpis",
     "jain_fairness",
     "area_spectrum_efficiency",
+    # rng
+    "DynamicRngStreams",
     # mobility & handover
     "TRACKING_REGISTRY",
+    "DynamicMobilityState",
+    "init_mobility_state",
+    "step_mobility_state",
     "generate_network_trajectories",
     "run_mobility_scenario",
     "run_mobility_tradeoff_study",
