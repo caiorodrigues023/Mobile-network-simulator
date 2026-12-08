@@ -50,6 +50,7 @@ EVENT_COLUMNS: tuple[str, ...] = (
     "outage",
     "ho_triggered",
     "ho_completed",
+    "beam_triggered",
     "beam_switch",
     "ping_pong",
     "rlf_triggered",
@@ -72,6 +73,37 @@ def _lin_to_db(val: np.ndarray) -> np.ndarray:
     return np.log(np.maximum(val, _LIN_FLOOR)) * _TEN_OVER_LN10
 
 
+def compute_instantaneous_ee_bits_j(
+    se_bps_hz: np.ndarray,
+    p_tx_dbm: np.ndarray,
+    b_total_hz: float,
+    *,
+    p_tx_w: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """
+    Calcula a Eficiência Energética instantânea em bits/Joule:
+        EE = (SE [bit/s/Hz] * B [Hz]) / P_tx [W]
+
+    Retorna exatamente ``0.0`` onde ``P_tx <= 0`` (ou ``p_tx_dbm`` não finito,
+    como UEs bloqueados no Dual-Loop), evitando ``inf`` e ``nan``.
+    """
+    se = np.asarray(se_bps_hz, dtype=np.float64)
+    if p_tx_w is not None:
+        p_w = np.asarray(p_tx_w, dtype=np.float64)
+    else:
+        p_dbm = np.asarray(p_tx_dbm, dtype=np.float64)
+        p_w = np.zeros_like(p_dbm, dtype=np.float64)
+        safe = np.isfinite(p_dbm) & (p_dbm < 3000.0)
+        p_w[safe] = _dbm_to_w(p_dbm[safe])
+
+    cap_bps = np.where(np.isfinite(se), np.maximum(se, 0.0) * float(b_total_hz), 0.0)
+    valid = np.isfinite(p_w) & (p_w > 0.0)
+    out_shape = np.broadcast_shapes(cap_bps.shape, p_w.shape)
+    out = np.zeros(out_shape, dtype=np.float64)
+    np.divide(cap_bps, p_w, out=out, where=valid)
+    return out
+
+
 @dataclass
 class DynamicSimResult:
     """
@@ -92,7 +124,7 @@ class DynamicSimResult:
     states_idx: Optional[np.ndarray] = None  # (T_log, K, 2 + M) int16
     kpis: Optional[np.ndarray] = None  # (T_log, K, 9) float32
     actions: Optional[np.ndarray] = None  # (T_log, K, 6) int16
-    events: Optional[np.ndarray] = None  # (T_log, K, 6) uint8
+    events: Optional[np.ndarray] = None  # (T_log, K, 7) uint8
     states_rssi_ap_raw: Optional[np.ndarray] = None  # (T_log, K, M) float32 se log_raw_rssi=True
     # Estados físicos finais (leves — úteis para diagnóstico e validação de R9)
     final_xy: Optional[np.ndarray] = None  # (K, 2) float64
@@ -282,10 +314,11 @@ def run_dynamic_simulation(
     acc_outage = 0
     acc_sinr_db = 0.0
     acc_se = 0.0
-    acc_sum_cap_mbps = 0.0
+    acc_sum_cap_bps = 0.0
     acc_tot_p_w = 0.0
     acc_ho_trig = 0
     acc_ho_comp = 0
+    acc_beam_trig = 0
     acc_beam_sw = 0
     acc_pp = 0
     acc_rlf = 0
@@ -485,7 +518,10 @@ def run_dynamic_simulation(
                 pending_beam_timer[ks_bl] = beam_lag_steps
 
         # 6. Física real do instante t: G_eff[k, i] = ganho do TX i no AP/feixe do RX k
-        p_tx_w = np.where(active_mask, _dbm_to_w(p_tx_dbm), 0.0)
+        p_tx_finite = active_mask & np.isfinite(p_tx_dbm) & (p_tx_dbm < 3000.0)
+        p_tx_w = np.zeros(K, dtype=float)
+        if np.any(p_tx_finite):
+            p_tx_w[p_tx_finite] = _dbm_to_w(p_tx_dbm[p_tx_finite])
         G_eff = g_real[:, serving_ap, serving_beam].T  # (K, K) — linhas = RX, colunas = TX
         sinr_lin = calculate_sinr_vector(G_eff, p_tx_w, p_noise)
         se_per_ue, _, sum_cap_bps, tot_p_w, outage_mask = evaluate_physical_kpis(
@@ -505,10 +541,11 @@ def run_dynamic_simulation(
             acc_outage += int(np.sum(outage_mask))
             acc_sinr_db += float(np.sum(sinr_db))
             acc_se += float(np.sum(se_per_ue))
-            acc_sum_cap_mbps += sum_cap_bps / 1e6
-            acc_tot_p_w += tot_p_w
+            acc_sum_cap_bps += float(sum_cap_bps)
+            acc_tot_p_w += float(tot_p_w)
             acc_ho_trig += int(np.sum(valid_ho))
             acc_ho_comp += int(np.sum(ho_completed))
+            acc_beam_trig += int(np.sum(valid_beam))
             acc_beam_sw += int(np.sum(beam_switched))
             acc_pp += int(np.sum(ping_pong))
             acc_rlf += int(np.sum(rlf_trig))
@@ -557,7 +594,7 @@ def run_dynamic_simulation(
             buf_kpis[log_pos, :, 4] = _w_to_dbm(interf_w)
             buf_kpis[log_pos, :, 5] = sinr_db
             buf_kpis[log_pos, :, 6] = se_per_ue
-            buf_kpis[log_pos, :, 7] = p_tx_dbm
+            buf_kpis[log_pos, :, 7] = np.where(active_mask, p_tx_dbm, -np.inf)
             buf_kpis[log_pos, :, 8] = _lin_to_db(beam_gain_lin)
 
             cmd_beam_col = np.where(valid_ho, ho_tgt_beam, beam_tgt)
@@ -575,9 +612,10 @@ def run_dynamic_simulation(
             buf_events[log_pos, :, 0] = outage_mask
             buf_events[log_pos, :, 1] = valid_ho
             buf_events[log_pos, :, 2] = ho_completed
-            buf_events[log_pos, :, 3] = beam_switched
-            buf_events[log_pos, :, 4] = ping_pong
-            buf_events[log_pos, :, 5] = rlf_trig
+            buf_events[log_pos, :, 3] = valid_beam
+            buf_events[log_pos, :, 4] = beam_switched
+            buf_events[log_pos, :, 5] = ping_pong
+            buf_events[log_pos, :, 6] = rlf_trig
             log_pos += 1
 
         # 8. Relógio: decrementa timers pendentes e avança política de potência
@@ -593,8 +631,10 @@ def run_dynamic_simulation(
     eval_samples = max(1, eval_steps * K)
     eval_duration_s = eval_steps * dt_s
     eval_min = eval_duration_s / 60.0
-    mean_sum_cap_mbps = acc_sum_cap_mbps / max(1, eval_steps)
+    mean_sum_cap_bps = acc_sum_cap_bps / max(1, eval_steps)
+    mean_sum_cap_mbps = mean_sum_cap_bps / 1e6
     mean_tot_p_w = acc_tot_p_w / max(1, eval_steps)
+    ee_bits_j = float(mean_sum_cap_bps / mean_tot_p_w) if mean_tot_p_w > 0.0 else 0.0
 
     summary_kpis: dict[str, Any] = {
         "n_steps": n_steps,
@@ -609,33 +649,45 @@ def run_dynamic_simulation(
         "mean_se_bps_hz": float(acc_se / eval_samples),
         "mean_sum_capacity_mbps": float(mean_sum_cap_mbps),
         "mean_tx_power_w": float(acc_tot_p_w / eval_samples),
-        "energy_efficiency_mbit_j": (
-            float(mean_sum_cap_mbps / mean_tot_p_w) if mean_tot_p_w > 0.0 else 0.0
-        ),
+        "energy_efficiency_bits_j": ee_bits_j,
+        "energy_efficiency_mbit_j": float(ee_bits_j / 1e6),
         "ho_triggered_total": acc_ho_trig,
         "ho_completed_total": acc_ho_comp,
         "ho_per_ue_per_min": float(acc_ho_comp / (K * eval_min)) if eval_min > 0.0 else 0.0,
         "ping_pong_total": acc_pp,
         "ping_pong_rate_pct": float(100.0 * acc_pp / acc_ho_comp) if acc_ho_comp > 0 else 0.0,
+        "beam_triggered_total": acc_beam_trig,
         "beam_switch_total": acc_beam_sw,
         "beam_switch_per_ue_per_min": (
             float(acc_beam_sw / (K * eval_min)) if eval_min > 0.0 else 0.0
         ),
         "rlf_total": acc_rlf,
-        "signaling_events_total": acc_ho_trig + acc_beam_sw,
+        "signaling_triggered_total": acc_ho_trig + acc_beam_trig,
+        "signaling_completed_total": acc_ho_comp + acc_beam_sw,
     }
     if save_logs and buf_kpis is not None and buf_t is not None:
         valid_log = buf_t >= (warmup_steps * dt_s - 1e-9)
         if np.any(valid_log):
             sinr_eval = buf_kpis[valid_log, :, 5]
+            ee_eval = compute_instantaneous_ee_bits_j(
+                buf_kpis[valid_log, :, 6],
+                buf_kpis[valid_log, :, 7],
+                config.b_total_hz,
+            )
             summary_kpis["p10_sinr_db"] = float(np.percentile(sinr_eval, 10))
             summary_kpis["p50_sinr_db"] = float(np.percentile(sinr_eval, 50))
+            summary_kpis["p10_ee_bits_j"] = float(np.percentile(ee_eval, 10))
+            summary_kpis["p50_ee_bits_j"] = float(np.percentile(ee_eval, 50))
         else:
             summary_kpis["p10_sinr_db"] = None
             summary_kpis["p50_sinr_db"] = None
+            summary_kpis["p10_ee_bits_j"] = None
+            summary_kpis["p50_ee_bits_j"] = None
     else:
         summary_kpis["p10_sinr_db"] = None
         summary_kpis["p50_sinr_db"] = None
+        summary_kpis["p10_ee_bits_j"] = None
+        summary_kpis["p50_ee_bits_j"] = None
 
     return DynamicSimResult(
         config=config,

@@ -12,6 +12,7 @@ from simulator.dynamic_sim import (
     ACTION_COLUMNS,
     EVENT_COLUMNS,
     KPI_COLUMNS,
+    compute_instantaneous_ee_bits_j,
     run_dynamic_simulation,
 )
 from simulator.policies import (
@@ -409,10 +410,22 @@ def test_smb_beam_switching_and_ho_cancels_pending_beam():
         init_xy=np.array([[470.0, 520.0]]),
         init_heading_rad=np.array([0.0]),
     )
+    assert EVENT_COLUMNS == (
+        "outage",
+        "ho_triggered",
+        "ho_completed",
+        "beam_triggered",
+        "beam_switch",
+        "ping_pong",
+        "rlf_triggered",
+    )
     assert res_b.events is not None and res_b.states_idx is not None
     assert np.all(res_b.states_idx[:, 0, 0] == 0)
     assert int(np.sum(res_b.events[:, 0, 2])) == 0  # nenhum HO
-    assert int(np.sum(res_b.events[:, 0, 3])) >= 2  # múltiplas trocas de feixe intra-AP
+    assert int(np.sum(res_b.events[:, 0, 3])) >= 2  # disparos de beam switch intra-AP
+    assert int(np.sum(res_b.events[:, 0, 4])) >= 2  # trocas de feixe concluídas intra-AP
+    assert res_b.summary_kpis["beam_triggered_total"] == int(np.sum(res_b.events[:, 0, 3]))
+    assert res_b.summary_kpis["beam_switch_total"] == int(np.sum(res_b.events[:, 0, 4]))
     assert res_b.states_rssi_serv_beams is not None and res_b.states_rssi_serv_beams.shape == (100, 1, 8)
 
     # HO cancela beam_switch pendente do AP antigo
@@ -446,12 +459,22 @@ def test_smb_beam_switching_and_ho_cancels_pending_beam():
         init_serving_beam=np.array([0]),
     )
     assert res_c.events is not None and res_c.states_idx is not None
-    assert int(np.sum(res_c.events[:, 0, 3])) == 0  # beam switch antigo cancelado!
+    assert int(np.sum(res_c.events[:, 0, 3])) == 1  # beam switch foi disparado em t = 2
+    assert res_c.events[2, 0, 3] == 1
+    assert int(np.sum(res_c.events[:, 0, 4])) == 0  # beam switch antigo cancelado pelo HO!
     assert int(np.sum(res_c.events[:, 0, 2])) == 1
     assert res_c.events[7, 0, 2] == 1
     assert res_c.states_idx[7, 0, 0] == 1 and res_c.states_idx[7, 0, 1] == 5
     # Em t = 8 (quando o beam 3 antigo venceria), feixe permanece 5 no AP 1
     assert res_c.states_idx[8, 0, 0] == 1 and res_c.states_idx[8, 0, 1] == 5
+    # Contabilidade separada: disparados (1 HO + 1 beam = 2) vs. concluídos (1 HO + 0 beam = 1)
+    assert res_c.summary_kpis["ho_triggered_total"] == 1
+    assert res_c.summary_kpis["ho_completed_total"] == 1
+    assert res_c.summary_kpis["beam_triggered_total"] == 1
+    assert res_c.summary_kpis["beam_switch_total"] == 0
+    assert res_c.summary_kpis["signaling_triggered_total"] == 2
+    assert res_c.summary_kpis["signaling_completed_total"] == 1
+    assert "signaling_events_total" not in res_c.summary_kpis
 
 
 # ---------------------------------------------------------------------------
@@ -488,9 +511,9 @@ def test_ping_pong_outage_and_optional_rlf():
     )
     assert res_pp.events is not None
     assert pol_pp.seen_sinr_t0 is not None and np.all(np.isposinf(pol_pp.seen_sinr_t0))
-    assert res_pp.events[10, 0, 4] == 0
-    assert res_pp.events[40, 0, 4] == 1
-    assert res_pp.events[110, 0, 4] == 0
+    assert res_pp.events[10, 0, 5] == 0
+    assert res_pp.events[40, 0, 5] == 1
+    assert res_pp.events[110, 0, 5] == 0
     assert res_pp.summary_kpis["ping_pong_total"] == 1
     assert res_pp.summary_kpis["ho_completed_total"] == 3
 
@@ -527,9 +550,9 @@ def test_ping_pong_outage_and_optional_rlf():
         init_serving_ap=np.array([0]),
     )
     assert res_rlf.events is not None and res_rlf.states_idx is not None
-    assert res_rlf.events[0, 0, 5] == 0  # NUNCA dispara RLF em t = 0!
-    assert np.all(res_rlf.events[:5, 0, 5] == 0)
-    assert res_rlf.events[5, 0, 5] == 1 and res_rlf.events[5, 0, 1] == 1
+    assert res_rlf.events[0, 0, 6] == 0  # NUNCA dispara RLF em t = 0!
+    assert np.all(res_rlf.events[:5, 0, 6] == 0)
+    assert res_rlf.events[5, 0, 6] == 1 and res_rlf.events[5, 0, 1] == 1
     assert res_rlf.events[7, 0, 2] == 1 and res_rlf.states_idx[7, 0, 0] == 1
     assert res_rlf.events[7, 0, 0] == 0  # saiu de outage após completar o RLF handover
 
@@ -588,12 +611,58 @@ def test_expert_modes_pluggable_policy_r9_isolation_and_save_logs():
         "outage_rate_pct",
         "mean_sinr_db",
         "mean_se_bps_hz",
+        "energy_efficiency_bits_j",
         "energy_efficiency_mbit_j",
         "ho_triggered_total",
         "ho_completed_total",
+        "beam_triggered_total",
+        "beam_switch_total",
+        "signaling_triggered_total",
+        "signaling_completed_total",
         "ping_pong_total",
     ):
         assert np.isclose(res_nolog.summary_kpis[key], res_ls.summary_kpis[key], rtol=1e-12, atol=1e-12)
+
+    assert np.isclose(
+        res_ls.summary_kpis["energy_efficiency_bits_j"],
+        res_ls.summary_kpis["energy_efficiency_mbit_j"] * 1e6,
+        rtol=1e-12,
+    )
+    assert res_ls.summary_kpis["p10_ee_bits_j"] is not None
+    assert res_ls.summary_kpis["p50_ee_bits_j"] is not None
+    assert 0.0 <= res_ls.summary_kpis["p10_ee_bits_j"] <= res_ls.summary_kpis["p50_ee_bits_j"]
+    assert res_nolog.summary_kpis["p10_ee_bits_j"] is None
+    assert res_nolog.summary_kpis["p50_ee_bits_j"] is None
+
+    # Proteção EE quando p_tx_w <= 0 / p_tx_dbm não finito (UE bloqueado no Dual-Loop)
+    se_arr = np.array([2.0, 3.0, 4.0, 0.0, np.nan])
+    p_dbm_arr = np.array([30.0, -np.inf, -5000.0, np.nan, 30.0])
+    ee_arr = compute_instantaneous_ee_bits_j(se_arr, p_dbm_arr, b_total_hz=100e6)
+    assert np.all(np.isfinite(ee_arr))
+    assert np.isclose(ee_arr[0], 200e6, rtol=1e-12)
+    assert np.all(ee_arr[1:] == 0.0)
+
+    ee_zero_w = compute_instantaneous_ee_bits_j(
+        np.array([5.0, 5.0]), np.array([30.0, 30.0]), b_total_hz=100e6, p_tx_w=np.array([0.0, -1.0])
+    )
+    assert np.array_equal(ee_zero_w, np.array([0.0, 0.0]))
+
+    class _ZeroPowerPolicy:
+        def reset(self, K: int, p_init_dbm: np.ndarray) -> None:
+            self._p = np.full(K, -np.inf, dtype=float)
+            self._step = np.zeros(K, dtype=np.int16)
+
+        def step(self, sinr_lin: np.ndarray, active: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            _ = sinr_lin, active
+            return self._p.copy(), self._step.copy()
+
+    cfg_zero_p = DynamicSimConfig(M=4, K=2, dt_s=0.01, t_sim_s=0.05, warmup_s=0.01, seed=1)
+    res_zp = run_dynamic_simulation(cfg_zero_p, power_policy=_ZeroPowerPolicy())
+    assert res_zp.summary_kpis["energy_efficiency_bits_j"] == 0.0
+    assert res_zp.summary_kpis["energy_efficiency_mbit_j"] == 0.0
+    assert res_zp.summary_kpis["p10_ee_bits_j"] == 0.0
+    assert res_zp.summary_kpis["p50_ee_bits_j"] == 0.0
+    assert res_zp.summary_kpis["outage_rate_pct"] == 100.0
 
     # warm-up exclui os primeiros 20 ticks (0.2 s) de summary_kpis, preservando todos os 60 no log
     assert res_ls.summary_kpis["warmup_steps"] == 20

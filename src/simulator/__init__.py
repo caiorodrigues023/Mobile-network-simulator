@@ -50,6 +50,7 @@ from .dynamic_sim import (
     KPI_COLUMNS,
     SERV_RSSI_COLUMNS,
     DynamicSimResult,
+    compute_instantaneous_ee_bits_j,
     run_dynamic_simulation,
 )
 from .entities import AP, UE
@@ -201,6 +202,7 @@ __all__ = [
     "DynamicRngStreams",
     # dynamic sim & policies (Step 2)
     "DynamicSimResult",
+    "compute_instantaneous_ee_bits_j",
     "run_dynamic_simulation",
     "SERV_RSSI_COLUMNS",
     "KPI_COLUMNS",
