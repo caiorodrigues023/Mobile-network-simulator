@@ -15,6 +15,9 @@ __pycache__/
 # Streamlit local secrets
 .streamlit/secrets.toml
 .vscode/settings.json
+
+# Saídas locais de simulações/datasets gerados
+outputs/
 src/mobile_network_simulator.egg-info/dependency_links.txt
 src/mobile_network_simulator.egg-info/PKG-INFO
 src/mobile_network_simulator.egg-info/requires.txt
