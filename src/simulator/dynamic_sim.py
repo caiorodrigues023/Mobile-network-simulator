@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Optional
+import time
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, replace
+from typing import Any, Optional, Sequence
 
 import numpy as np
 
@@ -708,4 +710,487 @@ def run_dynamic_simulation(
         final_h_ray=ch_state.h_ray.copy(),
         final_serving_ap=serving_ap.copy(),
         final_serving_beam=serving_beam.copy(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Calibração dinâmica de potência fixa em 2 estágios (Passo 3 — R7)
+# ---------------------------------------------------------------------------
+
+_MEAN_KPI_KEYS: tuple[str, ...] = (
+    "outage_rate_pct",
+    "mean_sinr_db",
+    "mean_se_bps_hz",
+    "mean_sum_capacity_mbps",
+    "mean_tx_power_w",
+    "ho_per_ue_per_min",
+    "beam_switch_per_ue_per_min",
+)
+
+_COUNT_KPI_KEYS: tuple[str, ...] = (
+    "ho_triggered_total",
+    "ho_completed_total",
+    "beam_triggered_total",
+    "beam_switch_total",
+    "ping_pong_total",
+    "rlf_total",
+    "signaling_triggered_total",
+    "signaling_completed_total",
+)
+
+
+@dataclass
+class PowerCalibrationResult:
+    """Resultado da busca binária em 2 estágios para calibrar ``p_fixed_dbm``."""
+
+    feasible: bool
+    p_tx_dbm: Optional[float]
+    outage_rate_pct: float
+    outage_at_p_max_pct: float
+    target_outage_pct: float
+    tol_pp: float
+    margin_to_p_max_db: Optional[float]
+    coarse_evals: int
+    fine_evals: int
+    total_evals: int
+    elapsed_s: float
+    seeds_coarse: tuple[int, ...]
+    seeds_fine: tuple[int, ...]
+    summary_kpis: dict[str, Any]
+    history: list[dict[str, Any]]
+    reason: str
+
+
+def _run_single_calibration_seed(cfg: DynamicSimConfig) -> dict[str, Any]:
+    """Worker picklable para avaliação de uma seed sem alocação de logs."""
+    return run_dynamic_simulation(cfg).summary_kpis
+
+
+def _aggregate_seed_kpis(
+    kpis_list: list[dict[str, Any]],
+    seeds: tuple[int, ...],
+) -> dict[str, Any]:
+    """Consolida ``summary_kpis`` entre múltiplas seeds (``save_logs=False``)."""
+    n = len(kpis_list)
+    first = kpis_list[0]
+    agg: dict[str, Any] = {
+        "n_steps": int(first["n_steps"]),
+        "warmup_steps": int(first["warmup_steps"]),
+        "eval_steps": int(first["eval_steps"]),
+        "eval_duration_s": float(first["eval_duration_s"]),
+        "K": int(first["K"]),
+        "M": int(first["M"]),
+        "j_eff": int(first["j_eff"]),
+        "n_seeds": n,
+        "seeds": list(seeds),
+    }
+    for key in _MEAN_KPI_KEYS:
+        agg[key] = float(np.mean([float(d[key]) for d in kpis_list]))
+
+    K_val = int(first["K"])
+    mean_sum_cap_bps = agg["mean_sum_capacity_mbps"] * 1e6
+    mean_tot_p_w = agg["mean_tx_power_w"] * K_val
+    ee_bits_j = float(mean_sum_cap_bps / mean_tot_p_w) if mean_tot_p_w > 0.0 else 0.0
+    agg["energy_efficiency_bits_j"] = ee_bits_j
+    agg["energy_efficiency_mbit_j"] = float(ee_bits_j / 1e6)
+
+    for key in _COUNT_KPI_KEYS:
+        vals = [int(d[key]) for d in kpis_list]
+        agg[key] = vals[0] if n == 1 else float(np.mean(vals))
+
+    tot_ho_comp = sum(int(d["ho_completed_total"]) for d in kpis_list)
+    tot_pp = sum(int(d["ping_pong_total"]) for d in kpis_list)
+    agg["ping_pong_rate_pct"] = (
+        float(100.0 * tot_pp / tot_ho_comp) if tot_ho_comp > 0 else 0.0
+    )
+    agg["p10_sinr_db"] = None
+    agg["p50_sinr_db"] = None
+    agg["p10_ee_bits_j"] = None
+    agg["p50_ee_bits_j"] = None
+    return agg
+
+
+def calibrate_fixed_power(
+    base_config: DynamicSimConfig,
+    *,
+    target_outage_pct: float = 10.0,
+    tol_pp: float = 0.25,
+    p_lo_dbm: float = -10.0,
+    p_hi_dbm: float = 30.0,
+    coarse_t_sim_s: Optional[float] = 60.0,
+    fine_t_sim_s: Optional[float] = None,
+    coarse_seeds: Optional[Sequence[int]] = None,
+    fine_seeds: Optional[Sequence[int]] = None,
+    coarse_half_window_db: float = 1.0,
+    fine_bracket_pad_db: float = 2.5,
+    coarse_max_iters: int = 8,
+    fine_max_iters: int = 12,
+    min_db_step: float = 0.05,
+    viability_margin_pp: float = 2.5,
+    eval_fine_p_max: bool = False,
+    max_workers: int = 1,
+) -> PowerCalibrationResult:
+    """
+    Calibra ``p_fixed_dbm`` no motor dinâmico real (``save_logs=False``,
+    respeitando ``warmup_s``) para atingir ``target_outage_pct ± tol_pp``.
+
+    Fluxo:
+      1. Checagem prévia de viabilidade em ``p_hi_dbm`` (padrão ``30.0 dBm``):
+         se o outage já ficar acima do alvo (além de ``viability_margin_pp`` no
+         estágio grosso, ou acima de ``tol_pp`` no fino), retorna
+         ``feasible=False`` imediatamente.
+      2. **Estágio grosso** (opcional, se ``coarse_t_sim_s < fine_t_sim_s``):
+         busca binária rápida para localizar ``P_tx`` em ``±coarse_half_window_db``.
+      3. **Estágio fino:** parte do centro estimado, garante colchete válido
+         (expandindo automaticamente até ``[p_lo_dbm, p_hi_dbm]`` se necessário) e
+         refina por busca binária até ``|outage - target| <= tol_pp`` ou
+         ``hi - lo <= min_db_step``.
+    """
+    if base_config.power_mode != "fixed":
+        raise ValueError(
+            f"calibrate_fixed_power requer power_mode='fixed', recebido {base_config.power_mode!r}"
+        )
+    if p_lo_dbm >= p_hi_dbm:
+        raise ValueError(f"p_lo_dbm ({p_lo_dbm}) deve ser < p_hi_dbm ({p_hi_dbm})")
+    if not (0.0 < target_outage_pct < 100.0):
+        raise ValueError(
+            f"target_outage_pct deve estar em (0, 100), recebido {target_outage_pct}"
+        )
+    if tol_pp < 0.0:
+        raise ValueError(f"tol_pp deve ser >= 0, recebido {tol_pp}")
+    if min_db_step <= 0.0:
+        raise ValueError(f"min_db_step deve ser > 0, recebido {min_db_step}")
+    if max_workers < 1:
+        raise ValueError(f"max_workers deve ser >= 1, recebido {max_workers}")
+
+    fine_t = float(base_config.t_sim_s if fine_t_sim_s is None else fine_t_sim_s)
+    if fine_t <= base_config.warmup_s:
+        raise ValueError(
+            f"fine_t_sim_s ({fine_t}) deve ser > warmup_s ({base_config.warmup_s})."
+        )
+
+    use_coarse = coarse_t_sim_s is not None and float(coarse_t_sim_s) < fine_t
+    coarse_t = float(coarse_t_sim_s) if use_coarse and coarse_t_sim_s is not None else fine_t
+    if use_coarse and coarse_t <= base_config.warmup_s:
+        raise ValueError(
+            f"coarse_t_sim_s ({coarse_t}) deve ser > warmup_s ({base_config.warmup_s})."
+        )
+
+    seeds_c = tuple(
+        int(s) for s in (coarse_seeds if coarse_seeds is not None else (base_config.seed,))
+    )
+    seeds_f = tuple(
+        int(s) for s in (fine_seeds if fine_seeds is not None else (base_config.seed,))
+    )
+    if not seeds_c or not seeds_f:
+        raise ValueError("coarse_seeds e fine_seeds devem conter ao menos 1 seed.")
+
+    t_start = time.perf_counter()
+    cache: dict[tuple[str, float], dict[str, Any]] = {}
+    history: list[dict[str, Any]] = []
+    counts = {"coarse": 0, "fine": 0}
+
+    def _eval(stage: str, p_dbm: float) -> dict[str, Any]:
+        key = (stage, round(float(p_dbm), 6))
+        if key in cache:
+            return cache[key]
+        t_dur = coarse_t if stage == "coarse" else fine_t
+        seeds = seeds_c if stage == "coarse" else seeds_f
+        cfgs = [
+            replace(
+                base_config,
+                p_fixed_dbm=float(p_dbm),
+                t_sim_s=t_dur,
+                seed=s,
+                save_logs=False,
+                record_expert=False,
+            )
+            for s in seeds
+        ]
+        if max_workers > 1 and len(cfgs) > 1:
+            with ProcessPoolExecutor(max_workers=min(max_workers, len(cfgs))) as pool:
+                per_seed = list(pool.map(_run_single_calibration_seed, cfgs))
+        else:
+            per_seed = [_run_single_calibration_seed(c) for c in cfgs]
+
+        agg = _aggregate_seed_kpis(per_seed, seeds)
+        cache[key] = agg
+        counts[stage] += 1
+        history.append(
+            {
+                "stage": stage,
+                "p_tx_dbm": float(p_dbm),
+                "t_sim_s": t_dur,
+                "n_seeds": len(seeds),
+                "outage_rate_pct": float(agg["outage_rate_pct"]),
+            }
+        )
+        return agg
+
+    def _finish(
+        *,
+        feasible: bool,
+        p_tx: Optional[float],
+        kpis: dict[str, Any],
+        out_pmax: float,
+        reason: str,
+    ) -> PowerCalibrationResult:
+        return PowerCalibrationResult(
+            feasible=feasible,
+            p_tx_dbm=(float(p_tx) if p_tx is not None else None),
+            outage_rate_pct=float(kpis["outage_rate_pct"]),
+            outage_at_p_max_pct=float(out_pmax),
+            target_outage_pct=float(target_outage_pct),
+            tol_pp=float(tol_pp),
+            margin_to_p_max_db=(float(p_hi_dbm - p_tx) if p_tx is not None else None),
+            coarse_evals=counts["coarse"],
+            fine_evals=counts["fine"],
+            total_evals=counts["coarse"] + counts["fine"],
+            elapsed_s=float(time.perf_counter() - t_start),
+            seeds_coarse=seeds_c,
+            seeds_fine=seeds_f,
+            summary_kpis=kpis,
+            history=history,
+            reason=reason,
+        )
+
+    out_pmax_ref: float
+    fine_hi_kpis: Optional[dict[str, Any]] = None
+
+    # 1. Checagem rápida de viabilidade em p_hi_dbm (30 dBm por padrão)
+    if use_coarse:
+        hi_c = _eval("coarse", p_hi_dbm)
+        out_hi_c = float(hi_c["outage_rate_pct"])
+        out_pmax_ref = out_hi_c
+        if out_hi_c > target_outage_pct + tol_pp + viability_margin_pp:
+            if eval_fine_p_max:
+                fine_hi_kpis = _eval("fine", p_hi_dbm)
+                out_pmax_ref = float(fine_hi_kpis["outage_rate_pct"])
+                if out_pmax_ref > target_outage_pct + tol_pp:
+                    return _finish(
+                        feasible=False,
+                        p_tx=None,
+                        kpis=fine_hi_kpis,
+                        out_pmax=out_pmax_ref,
+                        reason="outage_above_target_at_p_max",
+                    )
+            else:
+                return _finish(
+                    feasible=False,
+                    p_tx=None,
+                    kpis=hi_c,
+                    out_pmax=out_hi_c,
+                    reason="outage_above_target_at_p_max_coarse",
+                )
+
+        if out_hi_c > target_outage_pct - tol_pp or eval_fine_p_max:
+            fine_hi_kpis = _eval("fine", p_hi_dbm)
+            out_hi_f = float(fine_hi_kpis["outage_rate_pct"])
+            out_pmax_ref = out_hi_f
+            if out_hi_f > target_outage_pct + tol_pp:
+                return _finish(
+                    feasible=False,
+                    p_tx=None,
+                    kpis=fine_hi_kpis,
+                    out_pmax=out_hi_f,
+                    reason="outage_above_target_at_p_max",
+                )
+            if abs(out_hi_f - target_outage_pct) <= tol_pp:
+                return _finish(
+                    feasible=True,
+                    p_tx=p_hi_dbm,
+                    kpis=fine_hi_kpis,
+                    out_pmax=out_hi_f,
+                    reason="converged_at_p_max",
+                )
+
+        # 2. Estágio grosso (localiza P_tx em ±coarse_half_window_db)
+        lo_c_kpis = _eval("coarse", p_lo_dbm)
+        out_lo_c = float(lo_c_kpis["outage_rate_pct"])
+        if out_lo_c < target_outage_pct - tol_pp - viability_margin_pp:
+            return _finish(
+                feasible=False,
+                p_tx=None,
+                kpis=lo_c_kpis,
+                out_pmax=out_pmax_ref,
+                reason="outage_below_target_at_p_min_coarse",
+            )
+
+        c_lo, c_hi = float(p_lo_dbm), float(p_hi_dbm)
+        best_c_p = c_hi
+        best_c_err = abs(out_hi_c - target_outage_pct)
+        if abs(out_lo_c - target_outage_pct) < best_c_err:
+            best_c_p = c_lo
+            best_c_err = abs(out_lo_c - target_outage_pct)
+
+        for _ in range(coarse_max_iters):
+            if (c_hi - c_lo) <= 2.0 * coarse_half_window_db:
+                break
+            mid = 0.5 * (c_lo + c_hi)
+            mk = _eval("coarse", mid)
+            out_m = float(mk["outage_rate_pct"])
+            err_m = abs(out_m - target_outage_pct)
+            if err_m < best_c_err:
+                best_c_p = mid
+                best_c_err = err_m
+            if out_m > target_outage_pct:
+                c_lo = mid
+            else:
+                c_hi = mid
+            if err_m <= 0.5 * tol_pp:
+                break
+
+        p_center = best_c_p
+    else:
+        fine_hi_kpis = _eval("fine", p_hi_dbm)
+        out_hi_f = float(fine_hi_kpis["outage_rate_pct"])
+        out_pmax_ref = out_hi_f
+        if out_hi_f > target_outage_pct + tol_pp:
+            return _finish(
+                feasible=False,
+                p_tx=None,
+                kpis=fine_hi_kpis,
+                out_pmax=out_hi_f,
+                reason="outage_above_target_at_p_max",
+            )
+        if abs(out_hi_f - target_outage_pct) <= tol_pp:
+            return _finish(
+                feasible=True,
+                p_tx=p_hi_dbm,
+                kpis=fine_hi_kpis,
+                out_pmax=out_hi_f,
+                reason="converged_at_p_max",
+            )
+        p_center = 0.5 * (p_lo_dbm + p_hi_dbm)
+
+    # 3. Estágio fino (avalia p_center primeiro e garante colchete válido)
+    best_f_p = float(p_hi_dbm) if fine_hi_kpis is not None else float(p_center)
+    best_f_kpis = fine_hi_kpis
+
+    def _track_fine(p_val: float, kpis: dict[str, Any]) -> None:
+        nonlocal best_f_p, best_f_kpis
+        if best_f_kpis is None or abs(float(kpis["outage_rate_pct"]) - target_outage_pct) < abs(
+            float(best_f_kpis["outage_rate_pct"]) - target_outage_pct
+        ):
+            best_f_p = float(p_val)
+            best_f_kpis = kpis
+
+    if use_coarse:
+        center_kpis = _eval("fine", p_center)
+        _track_fine(p_center, center_kpis)
+        out_center = float(center_kpis["outage_rate_pct"])
+        if abs(out_center - target_outage_pct) <= tol_pp:
+            return _finish(
+                feasible=True,
+                p_tx=p_center,
+                kpis=center_kpis,
+                out_pmax=out_pmax_ref,
+                reason="converged",
+            )
+
+        pad = max(float(fine_bracket_pad_db), float(min_db_step))
+        if out_center > target_outage_pct:
+            f_lo = p_center
+            f_hi = min(p_hi_dbm, p_center + pad)
+            while True:
+                hk = _eval("fine", f_hi)
+                _track_fine(f_hi, hk)
+                out_hk = float(hk["outage_rate_pct"])
+                if abs(f_hi - p_hi_dbm) <= 1e-9:
+                    out_pmax_ref = out_hk
+                if abs(out_hk - target_outage_pct) <= tol_pp:
+                    return _finish(
+                        feasible=True,
+                        p_tx=f_hi,
+                        kpis=hk,
+                        out_pmax=out_pmax_ref,
+                        reason="converged",
+                    )
+                if out_hk <= target_outage_pct:
+                    break
+                if abs(f_hi - p_hi_dbm) <= 1e-9:
+                    return _finish(
+                        feasible=False,
+                        p_tx=None,
+                        kpis=hk,
+                        out_pmax=out_hk,
+                        reason="outage_above_target_at_p_max",
+                    )
+                f_lo = f_hi
+                pad *= 2.0
+                f_hi = min(p_hi_dbm, f_hi + pad)
+        else:
+            f_hi = p_center
+            f_lo = max(p_lo_dbm, p_center - pad)
+            while True:
+                lk = _eval("fine", f_lo)
+                _track_fine(f_lo, lk)
+                out_lk = float(lk["outage_rate_pct"])
+                if abs(out_lk - target_outage_pct) <= tol_pp:
+                    return _finish(
+                        feasible=True,
+                        p_tx=f_lo,
+                        kpis=lk,
+                        out_pmax=out_pmax_ref,
+                        reason="converged",
+                    )
+                if out_lk >= target_outage_pct:
+                    break
+                if abs(f_lo - p_lo_dbm) <= 1e-9:
+                    return _finish(
+                        feasible=False,
+                        p_tx=None,
+                        kpis=lk,
+                        out_pmax=out_pmax_ref,
+                        reason="outage_below_target_at_p_min",
+                    )
+                f_hi = f_lo
+                pad *= 2.0
+                f_lo = max(p_lo_dbm, f_lo - pad)
+    else:
+        lo_kpis = _eval("fine", p_lo_dbm)
+        _track_fine(p_lo_dbm, lo_kpis)
+        out_lo = float(lo_kpis["outage_rate_pct"])
+        if abs(out_lo - target_outage_pct) <= tol_pp:
+            return _finish(
+                feasible=True,
+                p_tx=p_lo_dbm,
+                kpis=lo_kpis,
+                out_pmax=out_pmax_ref,
+                reason="converged_at_p_min",
+            )
+        if out_lo < target_outage_pct - tol_pp:
+            return _finish(
+                feasible=False,
+                p_tx=None,
+                kpis=lo_kpis,
+                out_pmax=out_pmax_ref,
+                reason="outage_below_target_at_p_min",
+            )
+        f_lo, f_hi = float(p_lo_dbm), float(p_hi_dbm)
+
+    reason = "max_iters_or_min_step"
+    for _ in range(fine_max_iters):
+        if (f_hi - f_lo) <= min_db_step:
+            reason = "min_db_step_reached"
+            break
+        mid = 0.5 * (f_lo + f_hi)
+        mk = _eval("fine", mid)
+        _track_fine(mid, mk)
+        out_m = float(mk["outage_rate_pct"])
+        if abs(out_m - target_outage_pct) <= tol_pp:
+            reason = "converged"
+            break
+        if out_m > target_outage_pct:
+            f_lo = mid
+        else:
+            f_hi = mid
+
+    assert best_f_kpis is not None
+    return _finish(
+        feasible=True,
+        p_tx=best_f_p,
+        kpis=best_f_kpis,
+        out_pmax=out_pmax_ref,
+        reason=reason,
     )

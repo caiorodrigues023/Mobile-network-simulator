@@ -1,17 +1,31 @@
 # ---------------------------------------------------------------------------
-# test_dynamic_sim.py — Testes de integração/unitários do Passo 2 (R1, R4, R6, R8)
+# test_dynamic_sim.py — Testes dos Passos 2 e 3 (R1, R4, R6, R7, R8)
 # ---------------------------------------------------------------------------
 
 from __future__ import annotations
 
+import matplotlib
 import numpy as np
 import pytest
 
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
+
 from simulator.antennas import smb_gains
+from simulator.dataset_io import (
+    DATASET_SCHEMA_VERSION,
+    extract_top_n_features,
+    load_run_metadata,
+    load_run_npz,
+    save_run_npz,
+)
+from simulator.dynamic_plots import plot_system_summary, plot_ue_xray
 from simulator.dynamic_sim import (
     ACTION_COLUMNS,
     EVENT_COLUMNS,
     KPI_COLUMNS,
+    calibrate_fixed_power,
     compute_instantaneous_ee_bits_j,
     run_dynamic_simulation,
 )
@@ -670,3 +684,375 @@ def test_expert_modes_pluggable_policy_r9_isolation_and_save_logs():
     assert res_ls.t_s is not None and res_ls.t_s.shape == (60,)
     manual_out_pct = float(np.mean(res_ls.events[20:, :, 0]) * 100.0)
     assert np.isclose(res_ls.summary_kpis["outage_rate_pct"], manual_out_pct, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# 7. Persistência .npz + .json (Passo 3 — R7)
+# ---------------------------------------------------------------------------
+
+
+def test_dataset_io_roundtrip_npz_and_json_metadata(tmp_path):
+    # Caso A: SMB com L3 (alpha=0.2), log_raw_rssi=True e compressão ativa
+    cfg_smb = DynamicSimConfig(
+        M=4,
+        K=4,
+        dt_s=0.01,
+        t_sim_s=0.5,
+        warmup_s=0.1,
+        antenna_model="smb",
+        L=8,
+        J=8,
+        l3_alpha=0.2,
+        est_noise_std_db=1.5,
+        log_raw_rssi=True,
+        seed=101,
+    )
+    res_smb = run_dynamic_simulation(cfg_smb)
+    stem = tmp_path / "run_smb_v1.0"
+    npz_path, json_path = save_run_npz(res_smb, stem, compressed=True)
+    assert npz_path.is_file() and npz_path.suffix == ".npz"
+    assert json_path.is_file() and json_path.suffix == ".json"
+
+    meta = load_run_metadata(npz_path)
+    assert meta["schema_version"] == DATASET_SCHEMA_VERSION
+    assert meta["compressed"] is True
+    assert meta["rssi_representation"]["states_rssi_ap"] == "l3_filtered"
+    assert meta["rssi_representation"]["states_rssi_serv_beams"] == "l3_filtered"
+    assert meta["rssi_representation"]["log_raw_rssi"] is True
+    assert meta["rssi_representation"]["states_rssi_ap_raw_present"] is True
+    assert meta["columns"]["events"] == list(EVENT_COLUMNS)
+    assert len(meta["columns"]["events"]) == 7
+    assert "states_rssi_ap_raw" in meta["columns"]
+    for key in (
+        "energy_efficiency_bits_j",
+        "energy_efficiency_mbit_j",
+        "p10_ee_bits_j",
+        "p50_ee_bits_j",
+        "ho_triggered_total",
+        "ho_completed_total",
+        "beam_triggered_total",
+        "beam_switch_total",
+        "signaling_triggered_total",
+        "signaling_completed_total",
+    ):
+        assert key in meta["summary_kpis"]
+
+    for ref in (stem, npz_path, json_path):
+        reloaded = load_run_npz(ref)
+        assert reloaded.config == res_smb.config
+        for arr_name in (
+            "ap_xy",
+            "t_s",
+            "states_rssi_ap",
+            "states_rssi_serv_beams",
+            "states_serv_rssi",
+            "states_idx",
+            "kpis",
+            "actions",
+            "events",
+            "states_rssi_ap_raw",
+            "final_xy",
+            "final_heading_rad",
+            "final_z_shad",
+            "final_h_ray",
+            "final_serving_ap",
+            "final_serving_beam",
+        ):
+            orig = getattr(res_smb, arr_name)
+            got = getattr(reloaded, arr_name)
+            assert orig is not None and got is not None
+            assert got.shape == orig.shape
+            assert got.dtype == orig.dtype
+            assert np.array_equal(got, orig)
+        for key, orig_val in res_smb.summary_kpis.items():
+            got_val = reloaded.summary_kpis[key]
+            if isinstance(orig_val, float):
+                assert np.isclose(got_val, orig_val, rtol=1e-12, atol=1e-12)
+            else:
+                assert got_val == orig_val
+
+    # Caso B: Omni com l3_alpha=1.0 (bruto explícito), log_raw_rssi=False, sem compressão
+    cfg_omni = DynamicSimConfig(
+        M=4,
+        K=3,
+        dt_s=0.01,
+        t_sim_s=0.2,
+        warmup_s=0.0,
+        antenna_model="omni",
+        l3_alpha=1.0,
+        log_raw_rssi=False,
+        seed=202,
+    )
+    res_omni = run_dynamic_simulation(cfg_omni)
+    npz_o, _ = save_run_npz(res_omni, tmp_path / "run_omni.npz", compressed=False)
+    meta_o = load_run_metadata(npz_o)
+    assert meta_o["rssi_representation"]["states_rssi_ap"] == "raw_unfiltered"
+    assert meta_o["rssi_representation"]["log_raw_rssi"] is False
+    assert "states_rssi_ap_raw" not in meta_o["columns"]
+    rel_o = load_run_npz(npz_o)
+    assert rel_o.states_rssi_ap_raw is None
+    assert rel_o.config == cfg_omni
+
+    # Erro claro ao tentar salvar resultado sem logs
+    res_nolog = run_dynamic_simulation(
+        DynamicSimConfig(M=4, K=2, dt_s=0.01, t_sim_s=0.1, warmup_s=0.0, save_logs=False)
+    )
+    with pytest.raises(ValueError, match="save_logs=True"):
+        save_run_npz(res_nolog, tmp_path / "fail.npz")
+
+
+# ---------------------------------------------------------------------------
+# 8. Extração de features Top-N sem ue_id (Omni e SMB)
+# ---------------------------------------------------------------------------
+
+
+def test_extract_top_n_features_omni_and_smb(tmp_path):
+    # Omni com M=4 e top_n=4 → 3 vizinhos válidos + 1 slot com padding (-1)
+    cfg_o = DynamicSimConfig(
+        M=4,
+        K=4,
+        dt_s=0.01,
+        t_sim_s=0.4,
+        warmup_s=0.1,
+        antenna_model="omni",
+        l3_alpha=0.2,
+        seed=11,
+    )
+    res_o = run_dynamic_simulation(cfg_o)
+    feat_o = extract_top_n_features(res_o, top_n=4)
+    assert feat_o["t_s"].shape == (30,)  # 40 - 10 warmup
+    assert feat_o["n_valid_neighbors"] == 3
+    assert feat_o["rssi_source"] == "l3"
+    assert all("ue_id" not in name for name in feat_o["feature_names"])
+    assert feat_o["features"].shape == (30, 4, len(feat_o["feature_names"]))
+    assert feat_o["features"].dtype == np.float32
+    assert feat_o["serv_beams_rssi"].shape == (30, 4, 1)
+    assert np.all(np.isfinite(feat_o["features"]))
+    # AP servidor nunca aparece entre os vizinhos Top-N e último slot é padding
+    assert np.all(feat_o["top_n_ap_idx"][:, :, :3] != feat_o["serving_ap"][:, :, None])
+    assert np.all(feat_o["top_n_ap_idx"][:, :, 3] == -1)
+    assert np.all(feat_o["top_n_best_beam_idx"][:, :, 3] == -1)
+    assert np.all(feat_o["top_n_margin_db"][:, :, 3] == 0.0)
+    # Vizinhos válidos em ordem não crescente de RSSI
+    valid_r = feat_o["top_n_rssi_dbm"][:, :, :3]
+    assert np.all(valid_r[:, :, :-1] >= valid_r[:, :, 1:])
+
+    # include_warmup=True preserva todos os 40 ticks
+    feat_o_all = extract_top_n_features(res_o, top_n=2, include_warmup=True)
+    assert feat_o_all["t_s"].shape == (40,)
+
+    # use_raw_rssi=True falha quando log_raw_rssi=False
+    with pytest.raises(ValueError, match="log_raw_rssi=True"):
+        extract_top_n_features(res_o, top_n=2, use_raw_rssi=True)
+
+    # SMB com M=9, L=8, J=8, log_raw_rssi=True carregado direto do .npz
+    cfg_s = DynamicSimConfig(
+        M=9,
+        K=4,
+        dt_s=0.01,
+        t_sim_s=0.3,
+        warmup_s=0.05,
+        antenna_model="smb",
+        L=8,
+        J=8,
+        l3_alpha=0.2,
+        log_raw_rssi=True,
+        seed=22,
+    )
+    res_s = run_dynamic_simulation(cfg_s)
+    npz_s, _ = save_run_npz(res_s, tmp_path / "smb_feat.npz")
+    feat_s = extract_top_n_features(npz_s, top_n=4)
+    assert feat_s["n_valid_neighbors"] == 4
+    assert feat_s["serv_beams_rssi"].shape == (25, 4, 8)
+    assert "serv_best_beam_rssi_dbm" in feat_s["feature_names"]
+    assert "serv_best_beam_margin_db" in feat_s["feature_names"]
+    assert all("ue_id" not in name for name in feat_s["feature_names"])
+    assert np.all(feat_s["top_n_ap_idx"] >= 0)
+    assert np.all(feat_s["top_n_ap_idx"] != feat_s["serving_ap"][:, :, None])
+    assert np.all(
+        (feat_s["top_n_best_beam_idx"] >= 0) & (feat_s["top_n_best_beam_idx"] < 8)
+    )
+
+    feat_s_raw = extract_top_n_features(res_s, top_n=4, use_raw_rssi=True)
+    assert feat_s_raw["rssi_source"] == "raw"
+    assert res_s.states_serv_rssi is not None
+    expected_margin = feat_s_raw["top_n_rssi_dbm"] - res_s.states_serv_rssi[5:, :, 0:1]
+    assert np.allclose(feat_s_raw["top_n_margin_db"], expected_margin, atol=1e-5)
+
+    # Caso extremo M=1 (nenhum vizinho disponível)
+    res_m1 = run_dynamic_simulation(
+        DynamicSimConfig(M=1, K=2, dt_s=0.01, t_sim_s=0.1, warmup_s=0.0, seed=3),
+        ap_xy=np.array([[500.0, 500.0]]),
+    )
+    feat_m1 = extract_top_n_features(res_m1, top_n=3)
+    assert feat_m1["n_valid_neighbors"] == 0
+    assert np.all(feat_m1["top_n_ap_idx"] == -1)
+
+
+# ---------------------------------------------------------------------------
+# 9. Smoke tests de visualização (backend Agg, em memória e via .npz)
+# ---------------------------------------------------------------------------
+
+
+def test_dynamic_plots_smoke_agg(tmp_path):
+    cfg = DynamicSimConfig(
+        M=9,
+        K=4,
+        dt_s=0.01,
+        t_sim_s=0.8,
+        warmup_s=0.2,
+        velocity_kmh=120.0,
+        antenna_model="smb",
+        L=8,
+        J=8,
+        hysteresis_db=1.0,
+        ttt_ms=20.0,
+        ho_lag_ms=30.0,
+        beam_hysteresis_db=0.5,
+        seed=77,
+    )
+    res = run_dynamic_simulation(cfg)
+    npz_path, _ = save_run_npz(res, tmp_path / "plot_run.npz")
+
+    fig_x1 = plot_ue_xray(res, ue_idx=0)
+    try:
+        assert isinstance(fig_x1, Figure)
+        assert len(fig_x1.axes) == 5  # 4 painéis + eixo gêmeo twinx de P_tx
+        out_png = tmp_path / "xray_mem.png"
+        fig_x1.savefig(out_png, dpi=72)
+        assert out_png.stat().st_size > 0
+    finally:
+        plt.close(fig_x1)
+
+    fig_x2 = plot_ue_xray(npz_path, ue_idx=1, t_window=(0.15, 0.55))
+    try:
+        assert isinstance(fig_x2, Figure)
+        fig_x2.canvas.draw()
+    finally:
+        plt.close(fig_x2)
+
+    fig_s = plot_system_summary(npz_path, window_s=0.1)
+    try:
+        assert isinstance(fig_s, Figure)
+        assert len(fig_s.axes) == 6
+        assert "bits/J" in fig_s.axes[5].get_xlabel()
+        out_sys = tmp_path / "summary.png"
+        fig_s.savefig(out_sys, dpi=72)
+        assert out_sys.stat().st_size > 0
+    finally:
+        plt.close(fig_s)
+
+    # Caso com UEs bloqueados (p_tx_dbm = -inf) não deve gerar inf/nan na CDF de EE
+    class _BlockedPowerPolicy:
+        def reset(self, K: int, p_init_dbm: np.ndarray) -> None:
+            self._p = np.full(K, -np.inf, dtype=float)
+            self._s = np.zeros(K, dtype=np.int16)
+
+        def step(self, sinr_lin: np.ndarray, active: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            _ = sinr_lin, active
+            return self._p.copy(), self._s.copy()
+
+    res_blk = run_dynamic_simulation(
+        DynamicSimConfig(M=4, K=2, dt_s=0.01, t_sim_s=0.1, warmup_s=0.02, seed=5),
+        power_policy=_BlockedPowerPolicy(),
+    )
+    fig_b = plot_system_summary(res_blk, window_s=0.05)
+    try:
+        assert isinstance(fig_b, Figure)
+        fig_b.canvas.draw()
+    finally:
+        plt.close(fig_b)
+
+    with pytest.raises(ValueError, match="ue_idx"):
+        plot_ue_xray(res, ue_idx=99)
+
+
+# ---------------------------------------------------------------------------
+# 10. Calibração dinâmica de potência fixa em 2 estágios (viável e inviável)
+# ---------------------------------------------------------------------------
+
+
+def test_calibrate_fixed_power_feasible_and_infeasible():
+    # Caso viável: SMB 16x16 com carga leve (M=16, K=8) → outage @ 30 dBm bem abaixo de 10%
+    cfg_ok = DynamicSimConfig(
+        M=16,
+        K=8,
+        dt_s=0.01,
+        t_sim_s=8.0,
+        warmup_s=0.5,
+        velocity_kmh=50.0,
+        antenna_model="smb",
+        L=16,
+        J=16,
+        seed=42,
+    )
+    cal_ok = calibrate_fixed_power(
+        cfg_ok,
+        target_outage_pct=10.0,
+        tol_pp=0.5,
+        p_lo_dbm=-10.0,
+        p_hi_dbm=30.0,
+        coarse_t_sim_s=4.0,
+        fine_t_sim_s=8.0,
+        coarse_seeds=(42,),
+        fine_seeds=(42,),
+    )
+    assert cal_ok.feasible is True
+    assert cal_ok.p_tx_dbm is not None
+    assert -10.0 <= cal_ok.p_tx_dbm < 30.0
+    assert cal_ok.margin_to_p_max_db is not None and cal_ok.margin_to_p_max_db > 0.0
+    assert cal_ok.outage_at_p_max_pct < 10.0
+    assert abs(cal_ok.outage_rate_pct - 10.0) <= 0.5
+    assert cal_ok.coarse_evals >= 2 and cal_ok.fine_evals >= 1
+    assert cal_ok.total_evals == len(cal_ok.history)
+    assert "energy_efficiency_bits_j" in cal_ok.summary_kpis
+    assert "signaling_triggered_total" in cal_ok.summary_kpis
+    assert "signaling_completed_total" in cal_ok.summary_kpis
+
+    # Confirma reprodutibilidade exata do ponto calibrado em run_dynamic_simulation
+    check_res = run_dynamic_simulation(
+        DynamicSimConfig(
+            M=16,
+            K=8,
+            dt_s=0.01,
+            t_sim_s=8.0,
+            warmup_s=0.5,
+            velocity_kmh=50.0,
+            antenna_model="smb",
+            L=16,
+            J=16,
+            p_fixed_dbm=cal_ok.p_tx_dbm,
+            save_logs=False,
+            seed=42,
+        )
+    )
+    assert np.isclose(
+        check_res.summary_kpis["outage_rate_pct"], cal_ok.outage_rate_pct, atol=1e-12
+    )
+
+    # Caso inviável: Omni M=4, K=16 (piso de interferência >> 10% mesmo em 30 dBm)
+    cfg_bad = DynamicSimConfig(
+        M=4,
+        K=16,
+        dt_s=0.01,
+        t_sim_s=3.0,
+        warmup_s=0.5,
+        velocity_kmh=50.0,
+        antenna_model="omni",
+        seed=42,
+    )
+    cal_bad = calibrate_fixed_power(
+        cfg_bad,
+        target_outage_pct=10.0,
+        tol_pp=0.25,
+        p_hi_dbm=30.0,
+        coarse_t_sim_s=1.5,
+        fine_t_sim_s=3.0,
+    )
+    assert cal_bad.feasible is False
+    assert cal_bad.p_tx_dbm is None
+    assert cal_bad.margin_to_p_max_db is None
+    assert cal_bad.outage_at_p_max_pct > 20.0
+    # Abortou imediatamente na checagem de viabilidade em 30 dBm (sem busca binária!)
+    assert cal_bad.coarse_evals == 1 and cal_bad.fine_evals == 0
+    assert cal_bad.total_evals == 1

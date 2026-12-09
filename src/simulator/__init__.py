@@ -44,12 +44,22 @@ from .config import (
     MODEL_LABELS,
     PLOTLY_COLORS,
 )
+from .dataset_io import (
+    DATASET_SCHEMA_VERSION,
+    extract_top_n_features,
+    load_run_metadata,
+    load_run_npz,
+    save_run_npz,
+)
+from .dynamic_plots import plot_system_summary, plot_ue_xray
 from .dynamic_sim import (
     ACTION_COLUMNS,
     EVENT_COLUMNS,
     KPI_COLUMNS,
     SERV_RSSI_COLUMNS,
     DynamicSimResult,
+    PowerCalibrationResult,
+    calibrate_fixed_power,
     compute_instantaneous_ee_bits_j,
     run_dynamic_simulation,
 )
@@ -200,10 +210,19 @@ __all__ = [
     "area_spectrum_efficiency",
     # rng
     "DynamicRngStreams",
-    # dynamic sim & policies (Step 2)
+    # dynamic sim, policies, persistence & plots (Steps 2-3)
     "DynamicSimResult",
+    "PowerCalibrationResult",
+    "calibrate_fixed_power",
     "compute_instantaneous_ee_bits_j",
     "run_dynamic_simulation",
+    "DATASET_SCHEMA_VERSION",
+    "save_run_npz",
+    "load_run_npz",
+    "load_run_metadata",
+    "extract_top_n_features",
+    "plot_ue_xray",
+    "plot_system_summary",
     "SERV_RSSI_COLUMNS",
     "KPI_COLUMNS",
     "ACTION_COLUMNS",
