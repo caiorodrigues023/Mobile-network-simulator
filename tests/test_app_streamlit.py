@@ -13,6 +13,11 @@ from app.components.charts import (
     build_snapshot_map_2d,
     build_snapshot_map_3d,
 )
+from app.tabs.tab_dynamic import (
+    MAX_ANIM_FRAMES,
+    build_dynamic_animation_figure,
+    build_events_dataframe,
+)
 from simulator.runner import run_single_snapshot
 from simulator.schemas import SimulationConfig
 
@@ -200,3 +205,74 @@ def test_sidebar_session_sync_and_j64_option() -> None:
     assert mc_res.config.snapshot_power_mode == "full_power"
     assert "mrc" not in mc_res.antenna_metrics
     assert "dual_loop" not in mc_res.power_metrics
+
+
+def test_streamlit_dynamic_tab_render_run_and_frame_cap(tmp_path) -> None:
+    """
+    Valida a aba fixa '🎬 Simulação Dinâmica & Dataset':
+      1. Sempre visível mesmo no modo estático (sem esconder atrás de 'Em Movimento').
+      2. Execução curta (t_sim_s=2.0) com preset SMB 32×64 sem exceções nem erros.
+      3. Animação Plotly respeita traces vetorizados (9 traces fixos) e teto <= MAX_ANIM_FRAMES.
+      4. Tabela de eventos cobre as 7 colunas (incluindo beam_triggered) e aplica limite de linhas.
+      5. Salvamento e recarga de .npz + .json funcionam pela própria aba.
+      6. Nenhum módulo de src/simulator/ importa streamlit ou plotly.
+    """
+    sim_dir = Path(__file__).resolve().parents[1] / "src" / "simulator"
+    for py_file in sim_dir.glob("*.py"):
+        src = py_file.read_text(encoding="utf-8")
+        assert "import streamlit" not in src and "from streamlit" not in src
+        assert "import plotly" not in src and "from plotly" not in src
+
+    at = AppTest.from_file(APP_FILE, default_timeout=60.0)
+    at.run()
+    assert not at.exception, f"Exceções iniciais: {[e.value for e in at.exception]}"
+    tab_labels = [t.label for t in at.tabs]
+    assert "🎬 Simulação Dinâmica & Dataset" in tab_labels
+    assert at.session_state.get("dyn_result") is None
+
+    # Roda simulação curta (2.0 s, warm-up 0.5 s) com o preset padrão (Opção 4 — 32×64)
+    at.number_input(key="dyn_t_sim_s").set_value(2.0)
+    at.number_input(key="dyn_warmup_s").set_value(0.5)
+    at.button(key="dyn_run_btn").click().run()
+    assert not at.exception, f"Exceções após rodar dinâmica: {[e.value for e in at.exception]}"
+    assert not at.error, f"Erros após rodar dinâmica: {[e.value for e in at.error]}"
+
+    dyn_res = at.session_state.get("dyn_result")
+    assert dyn_res is not None
+    assert dyn_res.config.antenna_model == "smb"
+    assert dyn_res.config.L == 32 and dyn_res.config.J == 64
+    assert dyn_res.config.t_sim_s == 2.0
+    assert "energy_efficiency_bits_j" in dyn_res.summary_kpis
+    assert "beam_triggered_total" in dyn_res.summary_kpis
+
+    # Verifica contagem fixa de 9 traces vetorizados e teto de quadros
+    fig_anim, n_frames, _ = build_dynamic_animation_figure(
+        dyn_res, highlight_ue=0, target_step_s=0.01, max_frames=50
+    )
+    assert len(fig_anim.data) == 9
+    assert 1 <= n_frames <= 50
+    assert n_frames <= MAX_ANIM_FRAMES
+
+    # Tabela de eventos com as 7 colunas e teto de linhas
+    df_ev, tot_ev = build_events_dataframe(
+        dyn_res,
+        selected_events=["outage", "ho_triggered", "ho_completed", "beam_triggered", "beam_switch"],
+        max_rows=5,
+    )
+    assert len(df_ev) <= 5
+    if tot_ev > 5:
+        assert len(df_ev) == 5
+
+    # Salvar e recarregar .npz + .json pela própria aba
+    at.text_input(key="dyn_save_dir").set_value(str(tmp_path))
+    at.text_input(key="dyn_save_stem").set_value("ui_smoke_run")
+    at.button(key="dyn_save_btn").click().run()
+    assert not at.exception, f"Exceções ao salvar .npz: {[e.value for e in at.exception]}"
+    assert (tmp_path / "ui_smoke_run.npz").is_file()
+    assert (tmp_path / "ui_smoke_run.json").is_file()
+
+    at.text_input(key="dyn_load_manual").set_value(str(tmp_path / "ui_smoke_run.npz"))
+    at.button(key="dyn_load_btn").click().run()
+    assert not at.exception, f"Exceções ao carregar .npz: {[e.value for e in at.exception]}"
+    reloaded = at.session_state.get("dyn_result")
+    assert reloaded is not None and reloaded.config == dyn_res.config

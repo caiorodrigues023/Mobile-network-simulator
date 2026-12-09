@@ -19,6 +19,7 @@ import streamlit as st  # noqa: E402
 from app.components.sidebar import render_sidebar  # noqa: E402
 from app.tabs.tab_cdfs import render_tab_cdfs  # noqa: E402
 from app.tabs.tab_convergence import render_tab_convergence  # noqa: E402
+from app.tabs.tab_dynamic import render_tab_dynamic  # noqa: E402
 from app.tabs.tab_handover import render_tab_handover  # noqa: E402
 from app.tabs.tab_kpis import render_tab_kpis  # noqa: E402
 from app.tabs.tab_mobility import render_tab_mobility  # noqa: E402
@@ -59,13 +60,14 @@ def main() -> None:
 
     mc_result = st.session_state.get("mc_result")
 
-    # Abas dinâmicas: 5 abas no Modo Estático; 7 abas quando "Em Movimento" está ativo
+    # Abas: 6 fixas no Modo Estático (inclui Simulação Dinâmica); 8 com "Em Movimento" ativo
     tab_labels = [
         "🗺️ Snapshot & Visão Geral",
         "📊 KPIs & Gráficos",
         "📈 CDFs Comparativas",
         "📋 Tabela de UEs & Rodadas",
         "🔬 Convergência",
+        "🎬 Simulação Dinâmica & Dataset",
     ]
     is_mobile = config.ue_mode == "mobile"
     if is_mobile:
@@ -88,11 +90,13 @@ def main() -> None:
         render_tab_users(config, snapshot, mc_result)
     with tabs[4]:
         render_tab_convergence(config, snapshot, mc_result)
+    with tabs[5]:
+        render_tab_dynamic(config)
 
     if is_mobile:
-        with tabs[5]:
-            render_tab_mobility(config, snapshot)
         with tabs[6]:
+            render_tab_mobility(config, snapshot)
+        with tabs[7]:
             render_tab_handover(config, snapshot)
 
 
