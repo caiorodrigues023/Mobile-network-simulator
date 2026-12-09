@@ -162,3 +162,41 @@ def test_streamlit_mobile_mode_reveals_7_tabs_full_network() -> None:
     assert "🚗 Mobilidade & Beam Tracking" in mobile_labels
     assert "🔄 Handover (Hard vs. Soft)" in mobile_labels
     assert len(mobile_labels) == len(static_labels) + 2
+
+
+def test_sidebar_session_sync_and_j64_option() -> None:
+    """
+    Regressão (Passo 4):
+      1. Desmarcar 'mrc' e 'dual_loop' na sidebar deve sincronizar tab1_ant_select /
+         tab1_pwr_select para as opções ativas, sem vazar modelos desmarcados ao Monte Carlo.
+      2. O seletor de feixes SMB (sb_J) deve aceitar J = 64 (compatível com SMB 32×64).
+    """
+    at = AppTest.from_file(APP_FILE, default_timeout=60.0)
+    at.run()
+    assert at.session_state["tab1_ant_select"] == "mrc"
+    assert at.session_state["tab1_pwr_select"] == "dual_loop"
+
+    j_widget = at.sidebar.selectbox(key="sb_J")
+    assert "64" in j_widget.options
+    at.sidebar.selectbox(key="sb_L").select(32)
+    j_widget.select(64)
+    at.sidebar.multiselect(key="sb_ant_models").set_value(["smb"])
+    at.sidebar.multiselect(key="sb_pwr_algos").set_value(["full_power"])
+    at.sidebar.number_input(key="sb_mc_runs").set_value(10)
+    at.sidebar.text_input(key="sb_k_scenarios").set_value("4")
+    run_btn = next(b for b in at.sidebar.button if "Executar Monte Carlo" in b.label)
+    run_btn.click().run()
+
+    assert not at.exception, f"Exceções após sincronização: {[e.value for e in at.exception]}"
+    assert at.session_state["tab1_ant_select"] == "smb"
+    assert at.session_state["tab1_pwr_select"] == "full_power"
+    assert at.session_state["sb_J"] == 64
+
+    mc_res = at.session_state.get("mc_result")
+    assert mc_res is not None
+    assert mc_res.config.antenna.L == 32
+    assert mc_res.config.antenna.J == 64
+    assert mc_res.config.snapshot_antenna_model == "smb"
+    assert mc_res.config.snapshot_power_mode == "full_power"
+    assert "mrc" not in mc_res.antenna_metrics
+    assert "dual_loop" not in mc_res.power_metrics

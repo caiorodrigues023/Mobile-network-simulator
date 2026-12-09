@@ -382,7 +382,9 @@ def render_sidebar() -> tuple[SimulationConfig, bool, bool]:
 
             a1, a2 = st.columns(2)
             L_ant = a1.selectbox("Antenas MIMO (L)", options=[2, 4, 8, 16, 32, 64], key="sb_L")
-            J_smb = a2.selectbox("Feixes SMB (J)", options=[4, 8, 12, 16, 24, 32], key="sb_J")
+            J_smb = a2.selectbox(
+                "Feixes SMB (J)", options=[4, 8, 12, 16, 24, 32, 64], key="sb_J"
+            )
 
             a3, a4 = st.columns(2)
             aoa_err = a3.number_input(
@@ -556,7 +558,14 @@ def render_sidebar() -> tuple[SimulationConfig, bool, bool]:
             gamma_min = gamma_max - 5.0
 
         snap_ant = st.session_state.get("tab1_ant_select", ant_models[0])
+        if snap_ant not in ant_models:
+            snap_ant = ant_models[0]
+            st.session_state["tab1_ant_select"] = snap_ant
+
         snap_pwr = st.session_state.get("tab1_pwr_select", pwr_algos[-1])
+        if snap_pwr not in pwr_algos:
+            snap_pwr = pwr_algos[-1]
+            st.session_state["tab1_pwr_select"] = snap_pwr
 
         config = SimulationConfig(
             M=int(M),
